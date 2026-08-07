@@ -1,5 +1,6 @@
 import app from "./app";
 import { logger } from "./lib/logger";
+import { startAgentLoop, loadStrategyWeightsFromDB } from "./lib/agent-engine";
 
 const rawPort = process.env["PORT"];
 
@@ -22,4 +23,6 @@ app.listen(port, (err) => {
   }
 
   logger.info({ port }, "Server listening");
+  // Restore AI learning from DB before starting the agent loop
+  loadStrategyWeightsFromDB().then(() => startAgentLoop());
 });

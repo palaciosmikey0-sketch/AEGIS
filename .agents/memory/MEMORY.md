@@ -1,0 +1,2 @@
+- [Strategy weights persistence](strategy-weights-persistence.md) — adaptive weights are DB-persisted (strategyWeightsTable); loaded on startup via loadStrategyWeightsFromDB() before startAgentLoop()
+- [IBKR live trading requirement](ibkr-live-trading.md) — app runs in cloud; IBKR gateway runs locally; ngrok tunnel or same-VPS deploy required for live mode connection
