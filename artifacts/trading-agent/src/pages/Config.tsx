@@ -25,6 +25,7 @@ export default function Config() {
 
   const [ibkrForm, setIbkrForm] = useState({ gatewayUrl: "", accountId: "", mode: "paper" as "paper" | "live" });
   const [riskForm, setRiskForm] = useState({
+    capitalAllocationUsd: 4, fractionalSharesEnabled: true,
     maxPositionSizePct: 10, maxDailyLossPct: 5, maxOpenPositions: 10,
     stopLossDefault: 2, takeProfitDefault: 4, allowShort: false,
     maxLeverageRatio: 1, trailingStopEnabled: false, trailingStopPct: 2,
@@ -38,6 +39,8 @@ export default function Config() {
 
   useEffect(() => {
     if (risk) setRiskForm({
+      capitalAllocationUsd: risk.capitalAllocationUsd,
+      fractionalSharesEnabled: risk.fractionalSharesEnabled,
       maxPositionSizePct: risk.maxPositionSizePct,
       maxDailyLossPct: risk.maxDailyLossPct,
       maxOpenPositions: risk.maxOpenPositions,
@@ -263,6 +266,11 @@ export default function Config() {
             <>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
+                  <Label>Capital máximo por ciclo (USD)</Label>
+                  <Input type="number" value={riskForm.capitalAllocationUsd} onChange={e => setRiskForm(f => ({ ...f, capitalAllocationUsd: parseFloat(e.target.value) }))} min="0.70" step="0.01" />
+                  <p className="text-xs text-muted-foreground mt-1">Incluye reserva para comisiones de apertura y cierre</p>
+                </div>
+                <div>
                   <Label>Tamaño máximo de posición (%)</Label>
                   <Input type="number" value={riskForm.maxPositionSizePct} onChange={e => setRiskForm(f => ({ ...f, maxPositionSizePct: parseFloat(e.target.value) }))} min="1" max="100" step="0.5" />
                   <p className="text-xs text-muted-foreground mt-1">% del portafolio por posición</p>
@@ -293,6 +301,10 @@ export default function Config() {
               </div>
 
               <div className="flex flex-wrap gap-6 pt-1">
+                <div className="flex items-center gap-3">
+                  <Switch checked={riskForm.fractionalSharesEnabled} onCheckedChange={v => setRiskForm(f => ({ ...f, fractionalSharesEnabled: v }))} />
+                  <Label>Permitir acciones fraccionarias</Label>
+                </div>
                 <div className="flex items-center gap-3">
                   <Switch checked={riskForm.allowShort} onCheckedChange={v => setRiskForm(f => ({ ...f, allowShort: v }))} />
                   <Label>Permitir ventas en corto</Label>

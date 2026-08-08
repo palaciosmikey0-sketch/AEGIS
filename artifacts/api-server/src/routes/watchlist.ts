@@ -7,7 +7,7 @@ import {
   AddToWatchlistResponse,
   RemoveFromWatchlistParams,
 } from "@workspace/api-zod";
-import { getMarketDataForSymbol, generateSignal } from "../lib/agent-engine";
+import { getConfiguredMarketData, generateSignal } from "../lib/agent-engine";
 
 const router: IRouter = Router();
 
@@ -24,8 +24,8 @@ router.get("/watchlist", async (req, res): Promise<void> => {
   await seedWatchlist();
   const items = await db.select().from(watchlistTable);
 
-  const enriched = items.map(item => {
-    const market = getMarketDataForSymbol(item.symbol);
+  const enriched = await Promise.all(items.map(async (item) => {
+    const market = await getConfiguredMarketData(item.symbol);
     const sig = generateSignal(market.indicators, market.price);
     return {
       symbol: item.symbol,
@@ -35,7 +35,7 @@ router.get("/watchlist", async (req, res): Promise<void> => {
       changePct: market.changePct,
       signal: sig.type,
     };
-  });
+  }));
 
   res.json(GetWatchlistResponse.parse(enriched));
 });
@@ -50,7 +50,15 @@ router.post("/watchlist", async (req, res): Promise<void> => {
   const symbol = parsed.data.symbol.toUpperCase();
   await db.insert(watchlistTable).values({ symbol }).onConflictDoNothing();
 
-  const market = getMarketDataForSymbol(symbol);
+  let market;
+  try {
+    market = await getConfiguredMarketData(symbol);
+  } catch (error) {
+    res.status(503).json({
+      error: `Datos de mercado no disponibles: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return;
+  }
   const sig = generateSignal(market.indicators, market.price);
 
   res.status(201).json(AddToWatchlistResponse.parse({

@@ -424,6 +424,10 @@ export interface ConnectionTest {
 }
 
 export interface RiskSettings {
+  /** Maximum capital this agent is allowed to allocate, regardless of the account's larger balance. */
+  capitalAllocationUsd: number;
+  /** Allow fractional quantities when the broker and instrument support them. */
+  fractionalSharesEnabled: boolean;
   maxPositionSizePct: number;
   maxDailyLossPct: number;
   maxOpenPositions: number;
@@ -437,6 +441,9 @@ export interface RiskSettings {
 }
 
 export interface RiskSettingsInput {
+  /** @minimum 0 */
+  capitalAllocationUsd?: number;
+  fractionalSharesEnabled?: boolean;
   maxPositionSizePct?: number;
   maxDailyLossPct?: number;
   maxOpenPositions?: number;

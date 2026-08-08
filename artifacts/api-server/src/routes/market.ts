@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { GetMarketDataParams, GetMarketDataResponse } from "@workspace/api-zod";
-import { getMarketDataForSymbol } from "../lib/agent-engine";
+import { getConfiguredMarketData } from "../lib/agent-engine";
 
 const router: IRouter = Router();
 
@@ -12,8 +12,14 @@ router.get("/market/:symbol", async (req, res): Promise<void> => {
     return;
   }
 
-  const data = getMarketDataForSymbol(params.data.symbol.toUpperCase());
-  res.json(GetMarketDataResponse.parse(data));
+  try {
+    const data = await getConfiguredMarketData(params.data.symbol.toUpperCase());
+    res.json(GetMarketDataResponse.parse(data));
+  } catch (error) {
+    res.status(503).json({
+      error: `Datos de mercado no disponibles: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 });
 
 export default router;

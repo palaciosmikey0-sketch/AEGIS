@@ -552,6 +552,8 @@ export const TestIBKRConnectionResponse = zod.object({
  * @summary Get risk management settings
  */
 export const GetRiskSettingsResponse = zod.object({
+  "capitalAllocationUsd": zod.number().describe('Maximum capital this agent is allowed to allocate, regardless of the account\'s larger balance.'),
+  "fractionalSharesEnabled": zod.boolean().describe('Allow fractional quantities when the broker and instrument support them.'),
   "maxPositionSizePct": zod.number(),
   "maxDailyLossPct": zod.number(),
   "maxOpenPositions": zod.number(),
@@ -567,7 +569,13 @@ export const GetRiskSettingsResponse = zod.object({
 /**
  * @summary Update risk management settings
  */
+export const updateRiskSettingsBodyCapitalAllocationUsdMin = 0;
+
+
+
 export const UpdateRiskSettingsBody = zod.object({
+  "capitalAllocationUsd": zod.number().min(updateRiskSettingsBodyCapitalAllocationUsdMin).optional(),
+  "fractionalSharesEnabled": zod.boolean().optional(),
   "maxPositionSizePct": zod.number().optional(),
   "maxDailyLossPct": zod.number().optional(),
   "maxOpenPositions": zod.number().optional(),
@@ -580,6 +588,8 @@ export const UpdateRiskSettingsBody = zod.object({
 })
 
 export const UpdateRiskSettingsResponse = zod.object({
+  "capitalAllocationUsd": zod.number().describe('Maximum capital this agent is allowed to allocate, regardless of the account\'s larger balance.'),
+  "fractionalSharesEnabled": zod.boolean().describe('Allow fractional quantities when the broker and instrument support them.'),
   "maxPositionSizePct": zod.number(),
   "maxDailyLossPct": zod.number(),
   "maxOpenPositions": zod.number(),

@@ -7,6 +7,9 @@
  */
 
 export interface RiskSettingsInput {
+  /** @minimum 0 */
+  capitalAllocationUsd?: number;
+  fractionalSharesEnabled?: boolean;
   maxPositionSizePct?: number;
   maxDailyLossPct?: number;
   maxOpenPositions?: number;

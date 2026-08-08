@@ -60,6 +60,15 @@ export interface IBKRMarketData {
   changePct: number;
 }
 
+export interface IBKRHistoricalBar {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
 export interface IBKROrderRequest {
   conid: number;
   orderType: "MKT" | "LMT" | "STP" | "STP LMT";
@@ -93,6 +102,7 @@ export class IBKRClient {
       method,
       headers: { "Content-Type": "application/json", "User-Agent": "AEGIS-TradingAgent/1.0" },
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(12_000),
       // @ts-expect-error node-fetch agent option
       agent: isLocal ? localAgent : undefined,
     });
@@ -193,6 +203,27 @@ export class IBKRClient {
       change: parseFloat(String(d["7296"] ?? "0")) || 0,
       changePct: parseFloat(String(d["7291"] ?? "0")) || 0,
     }));
+  }
+
+  /** Get daily historical bars used by the indicator engine. */
+  async getHistoricalData(
+    conid: number,
+    period = "1y",
+    bar = "1d",
+  ): Promise<IBKRHistoricalBar[]> {
+    const data = await this.request<{ data?: Array<Record<string, unknown>> }>(
+      `/iserver/marketdata/history?conid=${conid}&period=${period}&bar=${bar}&outsideRth=false`,
+    );
+    return (data?.data ?? []).map((item) => ({
+      t: Number(item.t ?? 0),
+      o: Number(item.o ?? 0),
+      h: Number(item.h ?? 0),
+      l: Number(item.l ?? 0),
+      c: Number(item.c ?? 0),
+      v: Number(item.v ?? 0),
+    })).filter((item) =>
+      [item.o, item.h, item.l, item.c].every((value) => Number.isFinite(value) && value > 0),
+    );
   }
 
   /**

@@ -1,5 +1,6 @@
 import { ReactNode } from "react";
 import { Link, useLocation } from "wouter";
+import { useGetIBKRConfig } from "@workspace/api-client-react";
 import { 
   Activity, 
   BarChart2, 
@@ -13,6 +14,9 @@ import {
 
 export default function Layout({ children }: { children: ReactNode }) {
   const [location] = useLocation();
+  const { data: ibkr } = useGetIBKRConfig({
+    query: { queryKey: ["ibkr-config-layout"], refetchInterval: 10000 },
+  });
 
   const links = [
     { href: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -59,8 +63,9 @@ export default function Layout({ children }: { children: ReactNode }) {
         <header className="h-16 border-b border-border bg-card flex items-center justify-between px-6">
           <div className="flex items-center gap-4 text-sm text-muted-foreground">
             <span className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-primary animate-pulse"></span>
-              LIVE
+              <span className={`h-2 w-2 rounded-full ${ibkr?.connected ? "bg-green-500 animate-pulse" : "bg-yellow-500"}`}></span>
+              {ibkr?.mode === "live" ? "LIVE" : "PAPER"}
+              {!ibkr?.connected && <span className="text-xs text-yellow-500/80">(offline)</span>}
             </span>
           </div>
         </header>

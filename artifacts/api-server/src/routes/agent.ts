@@ -13,7 +13,8 @@ import {
   GetAgentSignalsResponse,
   GetAgentLogsQueryParams,
 } from "@workspace/api-zod";
-import { getAgentState, addLog, getMarketDataForSymbol, generateSignal, calculateIndicators, addPosition, removePosition } from "../lib/agent-engine";
+import { getAgentState, addLog, getConfiguredMarketData, generateSignal, generateSignalWithAI, addPosition, removePosition } from "../lib/agent-engine";
+import { IBKRClient } from "../lib/ibkr-client";
 
 const router: IRouter = Router();
 
@@ -123,46 +124,64 @@ router.post("/agent/command", async (req, res): Promise<void> => {
     if (buyMatch) {
       const qty = parseFloat(buyMatch[1]);
       const symbol = buyMatch[2].toUpperCase();
-      const market = getMarketDataForSymbol(symbol);
+      const market = await getConfiguredMarketData(symbol);
       interpretation = `Comprar ${qty} acciones de ${symbol} al precio de mercado ($${market.price.toFixed(2)})`;
-      actions.push(`Orden de COMPRA ejecutada: ${qty} x ${symbol} @ $${market.price.toFixed(2)}`);
-      await db.insert(ordersTable).values({
-        id: uuidv4(),
-        symbol,
-        side: "buy",
-        quantity: qty,
-        orderType: "market",
-        status: "filled",
-        filledPrice: market.price,
-        filledQuantity: qty,
-        filledAt: new Date(),
-        agentGenerated: false,
-      });
-      addPosition(symbol, qty, market.price);
-      await addLog("trade", "command", `Comando: COMPRAR ${qty} ${symbol} @ $${market.price.toFixed(2)}`, symbol, { command: text });
+      const ibkrRows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+      const ibkrConfig = ibkrRows[0];
+      const usesBroker = !!(
+        ibkrConfig?.connected &&
+        ibkrConfig.gatewayUrl &&
+        (ibkrConfig.mode === "live" || ibkrConfig.gatewayUrl !== "https://localhost:5000")
+      );
+      if (usesBroker) {
+        const client = new IBKRClient(ibkrConfig.gatewayUrl, ibkrConfig.accountId);
+        const contract = await client.searchContract(symbol);
+        if (!contract) throw new Error(`No se encontró el contrato de IBKR para ${symbol}`);
+        const result = await client.placeOrder({ conid: contract.conid, orderType: "MKT", side: "BUY", quantity: qty, tif: "DAY", referrer: "AEGIS-Command" });
+        if (result.replyId && !result.orderId) await client.confirmOrderReply(result.replyId);
+        const orderId = String(result.orderId ?? uuidv4());
+        await db.insert(ordersTable).values({ id: orderId, symbol, side: "buy", quantity: qty, orderType: "market", status: "pending", agentGenerated: false });
+        actions.push(`Orden de COMPRA enviada a IBKR: ${qty} x ${symbol} @ mercado`);
+        status = "pending";
+        await addLog("trade", "command", `Comando: COMPRA ${qty} ${symbol} enviado a IBKR`, symbol, { command: text, ibkrOrderId: result.orderId });
+      } else {
+        actions.push(`Orden de COMPRA ejecutada en PAPER: ${qty} x ${symbol} @ $${market.price.toFixed(2)}`);
+        await db.insert(ordersTable).values({ id: uuidv4(), symbol, side: "buy", quantity: qty, orderType: "market", status: "filled", filledPrice: market.price, filledQuantity: qty, filledAt: new Date(), agentGenerated: false });
+        addPosition(symbol, qty, market.price);
+        await addLog("trade", "command", `Comando: COMPRA PAPER ${qty} ${symbol} @ $${market.price.toFixed(2)}`, symbol, { command: text });
+      }
     }
     // SELL — English and Spanish
     else if (lower.match(/(?:vender?|sell)\s+(\d+(?:\.\d+)?)\s+([a-z.]+)/)) {
       const sellMatch = lower.match(/(?:vender?|sell)\s+(\d+(?:\.\d+)?)\s+([a-z.]+)/)!;
       const qty = parseFloat(sellMatch[1]);
       const symbol = sellMatch[2].toUpperCase();
-      const market = getMarketDataForSymbol(symbol);
+      const market = await getConfiguredMarketData(symbol);
       interpretation = `Vender ${qty} acciones de ${symbol} al precio de mercado ($${market.price.toFixed(2)})`;
-      actions.push(`Orden de VENTA ejecutada: ${qty} x ${symbol} @ $${market.price.toFixed(2)}`);
-      await db.insert(ordersTable).values({
-        id: uuidv4(),
-        symbol,
-        side: "sell",
-        quantity: qty,
-        orderType: "market",
-        status: "filled",
-        filledPrice: market.price,
-        filledQuantity: qty,
-        filledAt: new Date(),
-        agentGenerated: false,
-      });
-      removePosition(symbol, qty);
-      await addLog("trade", "command", `Comando: VENDER ${qty} ${symbol} @ $${market.price.toFixed(2)}`, symbol, { command: text });
+      const ibkrRows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+      const ibkrConfig = ibkrRows[0];
+      const usesBroker = !!(
+        ibkrConfig?.connected &&
+        ibkrConfig.gatewayUrl &&
+        (ibkrConfig.mode === "live" || ibkrConfig.gatewayUrl !== "https://localhost:5000")
+      );
+      if (usesBroker) {
+        const client = new IBKRClient(ibkrConfig.gatewayUrl, ibkrConfig.accountId);
+        const contract = await client.searchContract(symbol);
+        if (!contract) throw new Error(`No se encontró el contrato de IBKR para ${symbol}`);
+        const result = await client.placeOrder({ conid: contract.conid, orderType: "MKT", side: "SELL", quantity: qty, tif: "DAY", referrer: "AEGIS-Command" });
+        if (result.replyId && !result.orderId) await client.confirmOrderReply(result.replyId);
+        const orderId = String(result.orderId ?? uuidv4());
+        await db.insert(ordersTable).values({ id: orderId, symbol, side: "sell", quantity: qty, orderType: "market", status: "pending", agentGenerated: false });
+        actions.push(`Orden de VENTA enviada a IBKR: ${qty} x ${symbol} @ mercado`);
+        status = "pending";
+        await addLog("trade", "command", `Comando: VENTA ${qty} ${symbol} enviado a IBKR`, symbol, { command: text, ibkrOrderId: result.orderId });
+      } else {
+        actions.push(`Orden de VENTA ejecutada en PAPER: ${qty} x ${symbol} @ $${market.price.toFixed(2)}`);
+        await db.insert(ordersTable).values({ id: uuidv4(), symbol, side: "sell", quantity: qty, orderType: "market", status: "filled", filledPrice: market.price, filledQuantity: qty, filledAt: new Date(), agentGenerated: false });
+        removePosition(symbol, qty);
+        await addLog("trade", "command", `Comando: VENTA PAPER ${qty} ${symbol} @ $${market.price.toFixed(2)}`, symbol, { command: text });
+      }
     }
     // START — iniciar, start, correr, activar
     else if (/iniciar|start|correr|activar|empezar/.test(lower)) {
@@ -188,8 +207,8 @@ router.post("/agent/command", async (req, res): Promise<void> => {
     // ANALYZE — analizar, escanear, revisar, analyze, scan, check
     else if (/analizar|escanear|revisar|analyze|scan|check/.test(lower)) {
       const sym = extractSymbol(/(?:analizar|escanear|revisar|analyze|scan|check)\s+([a-z.]+)/) ?? "MERCADO";
-      const market = sym !== "MERCADO" ? getMarketDataForSymbol(sym) : null;
-      const signal = market ? generateSignal(market.indicators, market.price) : null;
+      const market = sym !== "MERCADO" ? await getConfiguredMarketData(sym) : null;
+      const signal = market ? await generateSignalWithAI(market.indicators, market.price, sym, { changePct: market.changePct, volume: market.volume }) : null;
       interpretation = `Análisis técnico de ${sym}`;
       if (market && signal) {
         actions.push(`Precio actual: $${market.price.toFixed(2)}`);
@@ -226,9 +245,9 @@ router.post("/agent/command", async (req, res): Promise<void> => {
 
 router.get("/agent/signals", async (req, res): Promise<void> => {
   const symbols = ["AAPL", "MSFT", "NVDA", "TSLA", "SPY", "AMZN"];
-  const signals = symbols.map(symbol => {
-    const market = getMarketDataForSymbol(symbol);
-    const sig = generateSignal(market.indicators, market.price);
+  const signals = await Promise.all(symbols.map(async (symbol) => {
+    const market = await getConfiguredMarketData(symbol);
+    const sig = await generateSignalWithAI(market.indicators, market.price, symbol, { changePct: market.changePct, volume: market.volume });
     return {
       id: uuidv4(),
       symbol,
@@ -241,7 +260,7 @@ router.get("/agent/signals", async (req, res): Promise<void> => {
       reason: sig.reason,
       strategyId: null,
     };
-  });
+  }));
 
   res.json(GetAgentSignalsResponse.parse(signals));
 });

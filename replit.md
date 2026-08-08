@@ -29,7 +29,8 @@ An autonomous AI trading agent that connects to Interactive Brokers (IBKR) via t
 - `lib/api-zod/src/generated/api.ts` — generated Zod schemas for backend validation
 - `lib/db/src/schema/index.ts` — DB schema (all tables, enums, types)
 - `artifacts/api-server/src/` — Express 5 API server
-  - `src/lib/agent-engine.ts` — technical indicators (RSI, MACD, EMA, SMA, BB, ATR), signal generation, simulated market data
+  - `src/lib/agent-engine.ts` — technical indicators (RSI, MACD, EMA, SMA, BB, ATR), signal generation, IBKR market data selection, paper simulator, risk gates
+  - `src/lib/ai-market-analyst.ts` — optional advisory OpenAI quantitative assessment; never has order tools
   - `src/routes/agent.ts` — agent control (start/stop/pause), logs, signals, commands
   - `src/routes/account.ts` — account summary, positions, orders
   - `src/routes/market.ts` — market data by symbol
@@ -43,7 +44,7 @@ An autonomous AI trading agent that connects to Interactive Brokers (IBKR) via t
 
 - Singleton pattern for config tables: `agentConfig`, `ibkrConfig`, `riskSettings` all use `id = "singleton"` PK
 - Pure-math technical indicators (no external library) to avoid build issues — all in `agent-engine.ts`
-- Simulated market data with 200-day price history per symbol (in-memory cache) for paper trading
+- Paper mode without a gateway uses in-memory simulated data; connected paper and live modes use authenticated IBKR snapshots and historical bars
 - After any DB schema changes, run `pnpm run typecheck:libs` to rebuild declarations before typechecking leaf packages
 - Never use `console.log` in server — use `req.log` in route handlers, `logger` elsewhere
 
@@ -69,7 +70,8 @@ An autonomous AI trading agent that connects to Interactive Brokers (IBKR) via t
 
 - After DB schema changes, always run `pnpm run typecheck:libs` before `pnpm run typecheck`
 - `technicalindicators` and `uuid` + `@types/uuid` are installed in `@workspace/api-server`
-- Market data is simulated (in-memory) for paper trading — IBKR gateway integration is the next step
+- Market data is simulated only when paper mode has no active gateway; the agent never falls back to simulation in LIVE
+- The optional OpenAI analyst is neutral during missing-key, authentication, or credit failures and uses a temporary cooldown
 - Query hooks require explicit `queryKey` in options — omitting it causes type errors
 
 ## Pointers

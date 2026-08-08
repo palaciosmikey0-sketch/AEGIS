@@ -3,6 +3,7 @@ import { db, agentConfigTable, agentLogsTable, ordersTable, strategiesTable, str
 import { eq } from "drizzle-orm";
 import { IBKRClient } from "./ibkr-client";
 import { logger } from "./logger";
+import { analyzeMarketWithAI, type AIMarketAssessment } from "./ai-market-analyst";
 
 
 // Technical indicator calculations (pure math, no external library dependency issues)
@@ -189,22 +190,19 @@ function strategyVolatility(ind: TechnicalIndicators, price: number): StrategyVo
   return { name: "ATR Volatility Filter", score, reason, weight: strategyWeights.atr };
 }
 
-// Strategy 6: Simulated News Sentiment (rotates based on time + symbol)
-function strategySentiment(symbol: string): StrategyVote {
-  const sentimentScenarios: Record<string, { score: number; reason: string }[]> = {
-    AAPL:  [{ score: 1.5, reason: "Noticias positivas: iPhone ventas récord en Asia" }, { score: -1, reason: "Noticias: Competencia china en smartphones" }, { score: 0.5, reason: "Servicios Apple creciendo 18% anual" }],
-    MSFT:  [{ score: 2, reason: "Azure cloud ganando cuota a AWS — crecimiento 29%" }, { score: 1, reason: "Copilot IA integrado en Office 365 — adopción masiva" }, { score: -0.5, reason: "Regulación antimonopolio EU en proceso" }],
-    NVDA:  [{ score: 3, reason: "Demanda de chips IA disparada — backlog 18 meses" }, { score: -1.5, reason: "Restricciones exportación chips a China" }, { score: 2, reason: "Nuevos contratos datacenter con Amazon y Google" }],
-    TSLA:  [{ score: -1, reason: "Bajada precios Tesla en China — márgenes bajo presión" }, { score: 1.5, reason: "Cybertruck entregas superan expectativas" }, { score: -0.5, reason: "Competencia BYD creciendo en Europa" }],
-    AMZN:  [{ score: 1, reason: "Prime Day batió récord — $12B en 48 horas" }, { score: 1.5, reason: "AWS AI services crecimiento acelerado" }, { score: 0, reason: "Costos logísticos estables tras reestructuración" }],
-    GOOGL: [{ score: 1, reason: "Gemini IA ganando usuarios — competencia a ChatGPT" }, { score: -1, reason: "Juicio antimonopolio buscador — riesgo regulatorio" }, { score: 0.5, reason: "YouTube Shorts monetización superando expectativas" }],
-    SPY:   [{ score: 1, reason: "Fed señala pausa en alzas de tasas — mercado optimista" }, { score: -1, reason: "Datos inflación CPI por encima de lo esperado" }, { score: 0.5, reason: "Empleo sólido — soft landing en progreso" }],
-    QQQ:   [{ score: 1.5, reason: "Rally tech — IA impulsa valuaciones al alza" }, { score: -1, reason: "Rendimientos bonos suben — presión en growth stocks" }, { score: 0, reason: "Earnings season mixta — sector tecnológico dividido" }],
+// Strategy 6: AI market context. It is neutral unless a real assessment is supplied.
+function strategySentiment(symbol: string, assessment?: AIMarketAssessment): StrategyVote {
+  const value = assessment ?? {
+    score: 0,
+    confidence: 0,
+    reason: "Análisis IA pendiente — sin noticias inventadas ni señal simulada",
   };
-  const scenarios = sentimentScenarios[symbol] ?? [{ score: 0, reason: "Sin noticias relevantes" }];
-  const idx = Math.floor(Date.now() / 120_000) % scenarios.length; // rotates every 2 min
-  const { score, reason } = scenarios[idx];
-  return { name: "News Sentiment Analysis", score, reason, weight: strategyWeights.sentiment };
+  return {
+    name: "AI Market Context",
+    score: value.score * value.confidence,
+    reason: `${value.reason} (confianza IA ${(value.confidence * 100).toFixed(0)}%)`,
+    weight: strategyWeights.sentiment,
+  };
 }
 
 // ─── Adaptive strategy weights (persisted to DB, loaded on startup) ──────────
@@ -308,7 +306,8 @@ export function getStrategyPerformance() { return { ...strategyPerformance }; }
 export function generateSignal(
   indicators: TechnicalIndicators,
   currentPrice: number,
-  symbol?: string
+  symbol?: string,
+  aiAssessment?: AIMarketAssessment,
 ): { type: "buy" | "sell" | "hold"; strength: number; confidence: number; reason: string; leadStrategy: keyof StrategyWeights } {
   const votes: StrategyVote[] = [
     strategyRSI(indicators),
@@ -316,7 +315,7 @@ export function generateSignal(
     strategyBollinger(indicators, currentPrice),
     strategyEMATrend(indicators, currentPrice),
     strategyVolatility(indicators, currentPrice),
-    ...(symbol ? [strategySentiment(symbol)] : []),
+    ...(symbol ? [strategySentiment(symbol, aiAssessment)] : []),
   ];
 
   // Weighted vote aggregation
@@ -356,11 +355,26 @@ export function generateSignal(
   const nameToKey: Record<string, keyof StrategyWeights> = {
     "RSI Mean Reversion": "rsi", "MACD Momentum": "macd",
     "Bollinger Breakout": "bollinger", "EMA Trend Following": "ema",
-    "ATR Volatility Filter": "atr", "News Sentiment Analysis": "sentiment",
+    "ATR Volatility Filter": "atr", "AI Market Context": "sentiment",
   };
   const leadStrategy = nameToKey[leadVote.name] ?? "rsi";
 
   return { type, strength, confidence, reason, leadStrategy };
+}
+
+export async function generateSignalWithAI(
+  indicators: TechnicalIndicators,
+  currentPrice: number,
+  symbol: string,
+  context: { changePct: number; volume: number },
+) {
+  const aiAssessment = await analyzeMarketWithAI(symbol, {
+    price: currentPrice,
+    changePct: context.changePct,
+    volume: context.volume,
+    indicators,
+  });
+  return generateSignal(indicators, currentPrice, symbol, aiAssessment);
 }
 
 export async function addLog(
@@ -519,6 +533,89 @@ export function getMarketDataForSymbol(symbol: string) {
   };
 }
 
+export async function getMarketDataFromIBKR(symbol: string, client: IBKRClient) {
+  const contract = await client.searchContract(symbol);
+  if (!contract) throw new Error(`No se encontró el contrato de IBKR para ${symbol}`);
+
+  const [bars, snapshots] = await Promise.all([
+    client.getHistoricalData(contract.conid),
+    client.getMarketDataSnapshot([contract.conid]),
+  ]);
+  if (bars.length < 30) {
+    throw new Error(`IBKR devolvió histórico insuficiente para ${symbol} (${bars.length} barras)`);
+  }
+
+  const latest = bars[bars.length - 1];
+  const snapshot = snapshots[0];
+  const price = snapshot?.lastPrice && snapshot.lastPrice > 0 ? snapshot.lastPrice : latest.c;
+  const previousClose = bars[bars.length - 2]?.c ?? latest.c;
+  const indicators = calculateIndicators(
+    bars.map((bar) => bar.c),
+    bars.map((bar) => bar.h),
+    bars.map((bar) => bar.l),
+    snapshot?.volume || latest.v || null,
+  );
+  const change = price - previousClose;
+  const signal = generateSignal(indicators, price, symbol);
+
+  return {
+    symbol,
+    price,
+    change,
+    changePct: previousClose > 0 ? (change / previousClose) * 100 : 0,
+    volume: snapshot?.volume || latest.v || 0,
+    high: latest.h,
+    low: latest.l,
+    open: latest.o,
+    previousClose,
+    timestamp: new Date().toISOString(),
+    indicators,
+    signal: signal.type,
+    conid: contract.conid,
+  };
+}
+
+/**
+ * Selects the only safe data source for the current account configuration.
+ * A connected IBKR paper account is still read from IBKR; local simulation is
+ * reserved for paper mode with no active gateway.
+ */
+export async function getConfiguredMarketData(symbol: string) {
+  const rows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+  const config = rows[0];
+  const defaultGateway = "https://localhost:5000";
+  const gatewayIsActive = !!(
+    config?.connected &&
+    config.gatewayUrl &&
+    (config.mode === "live" || config.gatewayUrl !== defaultGateway)
+  );
+
+  if (!gatewayIsActive) {
+    if (config?.mode === "live") {
+      throw new Error("LIVE está configurado pero el gateway de IBKR no está conectado");
+    }
+    return getMarketDataForSymbol(symbol);
+  }
+
+  const client = new IBKRClient(config.gatewayUrl, config.accountId);
+  const auth = await client.checkAuthStatus();
+  if (!auth.authenticated) {
+    await db.update(ibkrConfigTable)
+      .set({ connected: false })
+      .where(eq(ibkrConfigTable.id, "singleton"));
+    throw new Error("La sesión de IBKR ya no está autenticada");
+  }
+
+  try {
+    return await getMarketDataFromIBKR(symbol, client);
+  } catch (error) {
+    await db.update(ibkrConfigTable)
+      .set({ connected: false })
+      .where(eq(ibkrConfigTable.id, "singleton"));
+    throw error;
+  }
+}
+
 export function getWatchlistSymbols(): string[] {
   return SYMBOLS;
 }
@@ -602,14 +699,24 @@ function pickBrokerAmount(
   return 0;
 }
 
+const OPEN_COMMISSION_USD = 0.35;
+const CLOSE_COMMISSION_USD = 0.35;
+const ROUND_TRIP_COMMISSION_USD = OPEN_COMMISSION_USD + CLOSE_COMMISSION_USD;
+const MIN_EXPECTED_PROFIT_MULTIPLIER = 1.25;
+
 function calculateOrderQuantity(capital: number, price: number, fractional: boolean): number {
   if (!Number.isFinite(capital) || capital <= 0 || !Number.isFinite(price) || price <= 0) return 0;
-  // Leave a small buffer for market movement and commissions. Never use Math.max(1):
+  // Reserve both sides of the round trip before sizing. Never use Math.max(1):
   // that was the bug that turned a $4 account into 100+ share orders.
-  const raw = (capital * 0.95) / price;
+  const investableCapital = capital - ROUND_TRIP_COMMISSION_USD;
+  if (investableCapital <= 0) return 0;
+  const raw = (investableCapital * 0.95) / price;
   if (fractional) return Math.floor(raw * 10_000) / 10_000;
   return Math.floor(raw);
 }
+
+const lastOrderAtBySymbol = new Map<string, number>();
+const MIN_TRADE_INTERVAL_MS = 5 * 60_000;
 
 async function runAgentCycle(): Promise<void> {
   try {
@@ -645,6 +752,7 @@ async function runAgentCycle(): Promise<void> {
     const isLiveMode = ibkrCfg?.mode === "live";
     let ibkrClient: IBKRClient | null = null;
     let cycleBudget = capitalLimit;
+    let buyingPower = capitalLimit;
     const brokerPositions = new Map<string, number>();
 
     if (isBrokerConnected) {
@@ -654,7 +762,7 @@ async function runAgentCycle(): Promise<void> {
           ibkrClient.getAccountSummary(),
           ibkrClient.getPositions(),
         ]);
-        const buyingPower = pickBrokerAmount(summary, "buyingpower", "availablefunds", "totalcashvalue");
+        buyingPower = pickBrokerAmount(summary, "buyingpower", "availablefunds", "totalcashvalue");
         if (buyingPower <= 0) {
           await addLog("warning", "risk", "Operación omitida: IBKR no reportó poder de compra disponible");
           return;
@@ -675,17 +783,29 @@ async function runAgentCycle(): Promise<void> {
       return;
     }
 
-    // Analyze 2 random symbols per cycle, sharing one capital budget.
+    // Analyze 2 symbols per cycle, sharing one capital budget. A broker-connected
+    // paper account uses the exact same real data path as LIVE.
     const shuffled = [...TRADE_SYMBOLS].sort(() => Math.random() - 0.5).slice(0, 2);
     let remainingBudget = cycleBudget;
 
     for (const symbol of shuffled) {
-      const market = getMarketDataForSymbol(symbol);
+      let market;
+      try {
+        market = ibkrClient
+          ? await getMarketDataFromIBKR(symbol, ibkrClient)
+          : getMarketDataForSymbol(symbol);
+      } catch (err) {
+        await addLog("error", "ibkr", `Datos reales no disponibles para ${symbol}; operación omitida — ${err instanceof Error ? err.message : String(err)}`, symbol);
+        continue;
+      }
 
       // Evaluate past trade performance before generating new signal
       updateStrategyPerformance(symbol, market.price);
 
-      const signal = generateSignal(market.indicators, market.price, symbol);
+      const signal = await generateSignalWithAI(market.indicators, market.price, symbol, {
+        changePct: market.changePct,
+        volume: market.volume,
+      });
       const weights = getStrategyWeights();
       const topWeight = Math.max(...Object.values(weights));
       const leadKey = (Object.entries(weights).find(([, v]) => v === topWeight)?.[0] ?? "rsi") as keyof typeof weights;
@@ -699,6 +819,11 @@ async function runAgentCycle(): Promise<void> {
       if (signal.type !== "hold" && signal.confidence >= 0.6) {
         const strategy = strategies[Math.floor(Math.random() * strategies.length)];
         const side = signal.type;
+        const lastOrderAt = lastOrderAtBySymbol.get(symbol) ?? 0;
+        if (Date.now() - lastOrderAt < MIN_TRADE_INTERVAL_MS) {
+          await addLog("info", "risk", `Operación omitida en ${symbol}: intervalo mínimo entre operaciones aún no cumplido`, symbol);
+          continue;
+        }
 
         const brokerPosition = brokerPositions.get(symbol);
         const simulatedPosition = positionsCache.get(symbol)?.quantity ?? 0;
@@ -717,6 +842,25 @@ async function runAgentCycle(): Promise<void> {
           ? Math.min(quantity, Math.abs(availablePosition))
           : quantity;
         if (tradeQty <= 0) continue;
+
+        if (side === "buy") {
+          const maxNotional = Math.min(
+            remainingBudget,
+            buyingPower * (Number(risk?.maxPositionSizePct ?? 10) / 100),
+          );
+          if (tradeQty * market.price > maxNotional + 0.0001) {
+            await addLog("info", "risk", `Compra omitida en ${symbol}: supera el tamaño máximo de posición`, symbol);
+            continue;
+          }
+          const expectedGrossProfit = tradeQty * market.price * (Number(risk?.takeProfitDefault ?? 4) / 100);
+          if (expectedGrossProfit < ROUND_TRIP_COMMISSION_USD * MIN_EXPECTED_PROFIT_MULTIPLIER) {
+            await addLog("info", "risk", `Compra omitida en ${symbol}: beneficio esperado no cubre comisiones de apertura/cierre`, symbol, {
+              expectedGrossProfit,
+              roundTripCommission: ROUND_TRIP_COMMISSION_USD,
+            });
+            continue;
+          }
+        }
 
         let orderStatus: "filled" | "pending" = "pending";
         let ibkrOrderId: number | undefined;
@@ -738,6 +882,16 @@ async function runAgentCycle(): Promise<void> {
               }
               ibkrOrderId = result.orderId;
               orderStatus = "pending"; // IBKR fills asynchronously
+              await db.insert(ordersTable).values({
+                id: String(result.orderId ?? uuidv4()),
+                symbol,
+                side,
+                quantity: tradeQty,
+                orderType: "market",
+                status: "pending",
+                agentGenerated: true,
+                strategyId: strategy.id,
+              });
               await addLog("trade", "order",
                 `LIVE ${side === "buy" ? "COMPRA" : "VENTA"} ${tradeQty} ${symbol} @ mercado — enviado a IBKR [confianza: ${(signal.confidence * 100).toFixed(0)}%]`,
                 symbol, { ibkrOrderId, side, quantity: tradeQty, strategyId: strategy.id, leadStrategy: signal.leadStrategy }
@@ -772,6 +926,7 @@ async function runAgentCycle(): Promise<void> {
 
         // Track trade for performance evaluation
         lastTradePrice.set(symbol, { price: market.price, side, leadStrategy: signal.leadStrategy });
+        lastOrderAtBySymbol.set(symbol, Date.now());
 
         await db.update(agentConfigTable)
           .set({ tradesCount: (state.tradesCount ?? 0) + 1, updatedAt: new Date() })
