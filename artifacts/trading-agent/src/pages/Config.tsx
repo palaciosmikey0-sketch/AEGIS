@@ -18,7 +18,12 @@ import { CheckCircle, XCircle, Zap, Shield, AlertTriangle, Info, ExternalLink, M
 export default function Config() {
   const qc = useQueryClient();
   const { data: ibkr, isLoading: ibkrLoading } = useGetIBKRConfig();
-  const { data: risk, isLoading: riskLoading } = useGetRiskSettings();
+  const { data: risk, isLoading: riskLoading } = useGetRiskSettings({
+    query: {
+      queryKey: getGetRiskSettingsQueryKey(),
+      refetchInterval: 10000,
+    },
+  });
   const updateIBKR = useUpdateIBKRConfig();
   const testConnection = useTestIBKRConnection();
   const updateRisk = useUpdateRiskSettings();
@@ -257,45 +262,49 @@ export default function Config() {
       {/* Risk Settings */}
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2"><Shield className="h-5 w-5" /> Gestión de Riesgo</CardTitle>
+          <CardTitle className="flex items-center gap-2"><Shield className="h-5 w-5" /> Gestión de Riesgo <Badge className="ml-2 bg-blue-500/15 text-blue-400 border-blue-500/30">CONTROL IA AUTOMÁTICO</Badge></CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
+          <Alert className="border-blue-500/30 bg-blue-500/10">
+            <Info className="h-4 w-4 text-blue-400" />
+            <AlertDescription className="text-blue-300 text-sm">Los agentes recalculan esta tabla al iniciar y después de cada ciclo usando el capital y poder de compra actuales de IBKR. El valor histórico de $4 ya no limita la cuenta.</AlertDescription>
+          </Alert>
           {riskLoading ? (
             <div className="space-y-3">{[0, 1, 2, 3].map(i => <Skeleton key={i} className="h-10 w-full" />)}</div>
           ) : (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <Label>Capital máximo por ciclo (USD)</Label>
-                  <Input type="number" value={riskForm.capitalAllocationUsd} onChange={e => setRiskForm(f => ({ ...f, capitalAllocationUsd: parseFloat(e.target.value) }))} min="0.70" step="0.01" />
-                  <p className="text-xs text-muted-foreground mt-1">Incluye reserva para comisiones de apertura y cierre</p>
+                  <Label>Capital administrado por IA (USD)</Label>
+                  <Input type="number" value={riskForm.capitalAllocationUsd} readOnly min="0.70" step="0.01" />
+                  <p className="text-xs text-muted-foreground mt-1">Se toma automáticamente del capital/poder de compra actual de IBKR</p>
                 </div>
                 <div>
                   <Label>Tamaño máximo de posición (%)</Label>
-                  <Input type="number" value={riskForm.maxPositionSizePct} onChange={e => setRiskForm(f => ({ ...f, maxPositionSizePct: parseFloat(e.target.value) }))} min="1" max="100" step="0.5" />
+                  <Input type="number" value={riskForm.maxPositionSizePct} readOnly min="1" max="100" step="0.5" />
                   <p className="text-xs text-muted-foreground mt-1">% del portafolio por posición</p>
                 </div>
                 <div>
                   <Label>Pérdida máxima diaria (%)</Label>
-                  <Input type="number" value={riskForm.maxDailyLossPct} onChange={e => setRiskForm(f => ({ ...f, maxDailyLossPct: parseFloat(e.target.value) }))} min="0.5" max="50" step="0.5" />
+                  <Input type="number" value={riskForm.maxDailyLossPct} readOnly min="0.5" max="50" step="0.5" />
                   <p className="text-xs text-muted-foreground mt-1">El agente se para si supera este límite</p>
                 </div>
                 <div>
                   <Label>Máximo de posiciones abiertas</Label>
-                  <Input type="number" value={riskForm.maxOpenPositions} onChange={e => setRiskForm(f => ({ ...f, maxOpenPositions: parseInt(e.target.value) }))} min="1" max="100" />
+                  <Input type="number" value={riskForm.maxOpenPositions} readOnly min="1" max="100" />
                   <p className="text-xs text-muted-foreground mt-1">Número de posiciones simultáneas</p>
                 </div>
                 <div>
                   <Label>Stop Loss por defecto (%)</Label>
-                  <Input type="number" value={riskForm.stopLossDefault} onChange={e => setRiskForm(f => ({ ...f, stopLossDefault: parseFloat(e.target.value) }))} min="0.5" max="20" step="0.25" />
+                  <Input type="number" value={riskForm.stopLossDefault} readOnly min="0.5" max="20" step="0.25" />
                 </div>
                 <div>
                   <Label>Take Profit por defecto (%)</Label>
-                  <Input type="number" value={riskForm.takeProfitDefault} onChange={e => setRiskForm(f => ({ ...f, takeProfitDefault: parseFloat(e.target.value) }))} min="0.5" max="50" step="0.25" />
+                  <Input type="number" value={riskForm.takeProfitDefault} readOnly min="0.5" max="50" step="0.25" />
                 </div>
                 <div>
                   <Label>Apalancamiento máximo</Label>
-                  <Input type="number" value={riskForm.maxLeverageRatio} onChange={e => setRiskForm(f => ({ ...f, maxLeverageRatio: parseFloat(e.target.value) }))} min="1" max="4" step="0.25" />
+                  <Input type="number" value={riskForm.maxLeverageRatio} readOnly min="1" max="4" step="0.25" />
                   <p className="text-xs text-muted-foreground mt-1">1 = sin apalancamiento</p>
                 </div>
               </div>
@@ -321,10 +330,8 @@ export default function Config() {
                 </div>
               </div>
 
-              <div className="pt-2">
-                <Button onClick={handleSaveRisk} disabled={updateRisk.isPending}>
-                  {updateRisk.isPending ? "Guardando..." : "Guardar Configuración de Riesgo"}
-                </Button>
+              <div className="pt-2 text-xs text-muted-foreground">
+                Esta tabla es de solo lectura: el agente IA la recalcula con cada análisis de cuenta.
               </div>
             </>
           )}

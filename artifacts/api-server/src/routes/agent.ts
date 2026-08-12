@@ -1,5 +1,6 @@
 import { Router, type IRouter } from "express";
 import { v4 as uuidv4 } from "uuid";
+import { openai } from "../lib/openai-client";
 import { db, agentConfigTable, agentLogsTable, ordersTable, ibkrConfigTable } from "@workspace/db";
 import { eq, desc } from "drizzle-orm";
 import {
@@ -13,8 +14,16 @@ import {
   GetAgentSignalsResponse,
   GetAgentLogsQueryParams,
 } from "@workspace/api-zod";
-import { getAgentState, addLog, getConfiguredMarketData, generateSignal, generateSignalWithAI, addPosition, removePosition } from "../lib/agent-engine";
+import {
+  getAgentState,
+  addLog,
+  getConfiguredMarketData,
+  generateSignal,
+  generateSignalWithAI,
+  startAgentLoop,
+} from "../lib/agent-engine";
 import { IBKRClient } from "../lib/ibkr-client";
+import { prepareAITradingPlan } from "../lib/ai-trading-orchestrator";
 
 const router: IRouter = Router();
 
@@ -42,16 +51,56 @@ router.get("/agent/status", async (req, res): Promise<void> => {
 
 router.post("/agent/start", async (req, res): Promise<void> => {
   await ensureAgentConfig();
+
   // Sync agent mode from IBKR config so the dashboard badge reflects the real mode
-  const ibkrRows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
-  const agentMode = (ibkrRows[0]?.mode === "live" && ibkrRows[0]?.connected) ? "live" : "paper";
-  await db.update(agentConfigTable)
-    .set({ state: "running", mode: agentMode, startedAt: new Date(), errorMessage: null, updatedAt: new Date() })
+  const ibkrRows = await db
+    .select()
+    .from(ibkrConfigTable)
+    .where(eq(ibkrConfigTable.id, "singleton"));
+
+  const agentMode =
+    (ibkrRows[0]?.mode === "live" && ibkrRows[0]?.connected)
+      ? "live"
+      : "paper";
+
+  await db
+    .update(agentConfigTable)
+    .set({
+      state: "running",
+      mode: agentMode,
+      startedAt: new Date(),
+      errorMessage: null,
+      updatedAt: new Date(),
+    })
     .where(eq(agentConfigTable.id, "singleton"));
-  await addLog("info", "agent", `Agent started in ${agentMode.toUpperCase()} mode — scanning markets and executing strategies`);
+
+  await addLog(
+    "info",
+    "agent",
+    `Agente IA iniciado en modo ${agentMode.toUpperCase()} — comenzando análisis autónomo`
+  );
+
+  // Start the real autonomous AI trading loop.
+  // The loop itself verifies that the agent is in "running" state
+  // before performing any analysis or operation.
+  startAgentLoop();
+
   const state = await getAgentState();
-  const uptime = state.startedAt ? Math.floor((Date.now() - state.startedAt.getTime()) / 1000) : null;
-  res.json(StartAgentResponse.parse({ state: state.state, mode: state.mode, uptime, tradesCount: state.tradesCount, lastActivity: state.updatedAt?.toISOString() ?? null, errorMessage: null, activeStrategiesCount: state.activeStrategiesCount }));
+  const uptime = state.startedAt
+    ? Math.floor((Date.now() - state.startedAt.getTime()) / 1000)
+    : null;
+
+  res.json(
+    StartAgentResponse.parse({
+      state: state.state,
+      mode: state.mode,
+      uptime,
+      tradesCount: state.tradesCount,
+      lastActivity: state.updatedAt?.toISOString() ?? null,
+      errorMessage: null,
+      activeStrategiesCount: state.activeStrategiesCount,
+    })
+  );
 });
 
 router.post("/agent/stop", async (req, res): Promise<void> => {
@@ -138,17 +187,21 @@ router.post("/agent/command", async (req, res): Promise<void> => {
         const contract = await client.searchContract(symbol);
         if (!contract) throw new Error(`No se encontró el contrato de IBKR para ${symbol}`);
         const result = await client.placeOrder({ conid: contract.conid, orderType: "MKT", side: "BUY", quantity: qty, tif: "DAY", referrer: "AEGIS-Command" });
-        if (result.replyId && !result.orderId) await client.confirmOrderReply(result.replyId);
-        const orderId = String(result.orderId ?? uuidv4());
+        let ibkrOrderId = result.orderId;
+        if (result.replyId && !ibkrOrderId) {
+          const confirmed = await client.confirmOrderReply(result.replyId);
+          ibkrOrderId = confirmed.orderId;
+        }
+        if (!ibkrOrderId) {
+          throw new Error("IBKR no devolvió un orderId después de enviar/confirmar la orden.");
+        }
+        const orderId = String(ibkrOrderId);
         await db.insert(ordersTable).values({ id: orderId, symbol, side: "buy", quantity: qty, orderType: "market", status: "pending", agentGenerated: false });
         actions.push(`Orden de COMPRA enviada a IBKR: ${qty} x ${symbol} @ mercado`);
         status = "pending";
-        await addLog("trade", "command", `Comando: COMPRA ${qty} ${symbol} enviado a IBKR`, symbol, { command: text, ibkrOrderId: result.orderId });
+        await addLog("trade", "command", `Comando: COMPRA ${qty} ${symbol} enviado a IBKR`, symbol, { command: text, ibkrOrderId });
       } else {
-        actions.push(`Orden de COMPRA ejecutada en PAPER: ${qty} x ${symbol} @ $${market.price.toFixed(2)}`);
-        await db.insert(ordersTable).values({ id: uuidv4(), symbol, side: "buy", quantity: qty, orderType: "market", status: "filled", filledPrice: market.price, filledQuantity: qty, filledAt: new Date(), agentGenerated: false });
-        addPosition(symbol, qty, market.price);
-        await addLog("trade", "command", `Comando: COMPRA PAPER ${qty} ${symbol} @ $${market.price.toFixed(2)}`, symbol, { command: text });
+        throw new Error("IBKR no está conectado/autenticado. No se ejecutan órdenes simuladas.");
       }
     }
     // SELL — English and Spanish
@@ -170,26 +223,63 @@ router.post("/agent/command", async (req, res): Promise<void> => {
         const contract = await client.searchContract(symbol);
         if (!contract) throw new Error(`No se encontró el contrato de IBKR para ${symbol}`);
         const result = await client.placeOrder({ conid: contract.conid, orderType: "MKT", side: "SELL", quantity: qty, tif: "DAY", referrer: "AEGIS-Command" });
-        if (result.replyId && !result.orderId) await client.confirmOrderReply(result.replyId);
-        const orderId = String(result.orderId ?? uuidv4());
+        let ibkrOrderId = result.orderId;
+        if (result.replyId && !ibkrOrderId) {
+          const confirmed = await client.confirmOrderReply(result.replyId);
+          ibkrOrderId = confirmed.orderId;
+        }
+        if (!ibkrOrderId) {
+          throw new Error("IBKR no devolvió un orderId después de enviar/confirmar la orden.");
+        }
+        const orderId = String(ibkrOrderId);
         await db.insert(ordersTable).values({ id: orderId, symbol, side: "sell", quantity: qty, orderType: "market", status: "pending", agentGenerated: false });
         actions.push(`Orden de VENTA enviada a IBKR: ${qty} x ${symbol} @ mercado`);
         status = "pending";
-        await addLog("trade", "command", `Comando: VENTA ${qty} ${symbol} enviado a IBKR`, symbol, { command: text, ibkrOrderId: result.orderId });
+        await addLog("trade", "command", `Comando: VENTA ${qty} ${symbol} enviado a IBKR`, symbol, { command: text, ibkrOrderId });
       } else {
-        actions.push(`Orden de VENTA ejecutada en PAPER: ${qty} x ${symbol} @ $${market.price.toFixed(2)}`);
-        await db.insert(ordersTable).values({ id: uuidv4(), symbol, side: "sell", quantity: qty, orderType: "market", status: "filled", filledPrice: market.price, filledQuantity: qty, filledAt: new Date(), agentGenerated: false });
-        removePosition(symbol, qty);
-        await addLog("trade", "command", `Comando: VENTA PAPER ${qty} ${symbol} @ $${market.price.toFixed(2)}`, symbol, { command: text });
+        throw new Error("IBKR no está conectado/autenticado. No se ejecutan órdenes simuladas.");
       }
     }
-    // START — iniciar, start, correr, activar
-    else if (/iniciar|start|correr|activar|empezar/.test(lower)) {
-      interpretation = "Iniciar el agente de trading";
-      actions.push("Agente activado — escaneando mercados");
-      await db.update(agentConfigTable).set({ state: "running", startedAt: new Date(), updatedAt: new Date() }).where(eq(agentConfigTable.id, "singleton"));
-      await addLog("info", "command", `Comando: Iniciar agente`, undefined, { command: text });
+    // AI FULL PLAN — el panel ya no se limita a comandos regex; puede pedir al
+    // agente que reconstruya riesgo + estrategia + investigación + veredicto.
+    else if (/(plan|estrategia|oportunidad|mercado completo|preparar|prepara|mejor operación|mejor oportunidad)/.test(lower)) {
+      interpretation = "Ejecutar análisis autónomo completo de los agentes IA";
+      actions.push("Consultando capital y poder de compra actuales de IBKR");
+      const plan = await prepareAITradingPlan();
+      actions.push(`Gestión de riesgo: $${plan.risk.capitalUsd.toFixed(2)} | ${plan.risk.maxOpenPositions} posición(es) | SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}%`);
+      actions.push(`Estrategia IA: ${plan.decision.strategyName}`);
+      actions.push(`Veredicto: ${plan.decision.decision} | ${plan.decision.symbol} ${plan.decision.side} | probabilidad ${(plan.decision.probability * 100).toFixed(1)}%`);
+      actions.push(plan.decision.reasoning);
+      await addLog("signal", "command", `Plan autónomo solicitado: ${plan.decision.decision} ${plan.decision.symbol}`, plan.decision.symbol, { plan });
     }
+    // START — iniciar, start, correr, activar
+      else if (/iniciar|start|correr|activar|empezar/.test(lower)) {
+        interpretation = "Iniciar el agente autónomo de trading";
+
+        await db
+          .update(agentConfigTable)
+          .set({
+            state: "running",
+            startedAt: new Date(),
+            updatedAt: new Date(),
+            errorMessage: null,
+          })
+          .where(eq(agentConfigTable.id, "singleton"));
+
+        startAgentLoop();
+
+        actions.push(
+          "Agente IA activado — iniciando análisis autónomo de capital, riesgo, mercado, estrategia y órdenes"
+        );
+
+        await addLog(
+          "info",
+          "command",
+          "Agente IA iniciado desde el panel de comandos",
+          undefined,
+          { command: text }
+        );
+      }
     // STOP — detener, parar, stop, halt
     else if (/detener|parar|stop|halt|matar/.test(lower)) {
       interpretation = "Detener el agente de trading";
@@ -221,10 +311,47 @@ router.post("/agent/command", async (req, res): Promise<void> => {
       await addLog("signal", "command", `Análisis solicitado: ${sym}`, sym === "MERCADO" ? undefined : sym, { command: text });
     }
     else {
-      interpretation = `Comando recibido: "${text}" — procesando...`;
-      actions.push("Comando registrado en el log del agente");
-      status = "pending";
-      await addLog("info", "command", `Comando: ${text}`, undefined, { command: text });
+      interpretation = "Consultando al agente IA...";
+
+      const response = await openai.responses.create({
+        model: "gpt-5.5",
+        instructions: `
+    Eres el agente IA de una plataforma de trading.
+
+    Tu función en esta etapa es conversar con el usuario y comprender sus
+    solicitudes relacionadas con el mercado, análisis, estrategias y trading.
+
+    IMPORTANTE:
+    - No inventes precios, posiciones, saldos ni datos de mercado.
+    - Todavía no tienes autorización para ejecutar una operación desde este bloque.
+    - Si el usuario solicita una operación, explica que primero debe pasar por
+      el sistema de análisis, riesgo y aprobación.
+    - Responde en español salvo que el usuario escriba en otro idioma.
+    - Sé claro y conciso.
+    `,
+        input: text,
+      });
+
+      const aiText = response.output_text?.trim();
+
+      if (!aiText) {
+        throw new Error("El agente IA no devolvió una respuesta.");
+      }
+
+      actions.push(aiText);
+      status = "executed";
+
+      await addLog(
+        "info",
+        "command",
+        `Agente IA respondió al comando: ${text}`,
+        undefined,
+        {
+          command: text,
+          aiResponse: aiText,
+          openaiResponseId: response.id,
+        },
+      );
     }
   } catch (err) {
     status = "error";

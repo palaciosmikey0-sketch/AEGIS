@@ -18,6 +18,9 @@ const EXAMPLE_COMMANDS = [
   "comprar 10 AAPL",
   "vender 20 TSLA",
   "analizar NVDA",
+  "prepara la mejor oportunidad",
+  "crea una estrategia con el capital actual",
+  "analiza el mercado completo",
   "iniciar agente",
   "pausar agente",
   "detener agente",
@@ -193,11 +196,11 @@ export default function Command() {
     <div className="space-y-4 h-full flex flex-col">
       <div className="flex items-center gap-3">
         <Terminal className="h-6 w-6 text-primary" />
-        <h1 className="text-2xl font-bold tracking-tight">Comandos al Agente</h1>
+        <h1 className="text-2xl font-bold tracking-tight">Chat con los Agentes IA</h1>
       </div>
 
       <p className="text-sm text-muted-foreground">
-        Escribe o habla directamente al agente en español o inglés. Puedes comprar, vender, analizar acciones o controlar el agente con tu voz.
+        Escribe o habla directamente a los agentes en español o inglés. Puedes pedir análisis, estrategia, gestión de riesgo, la mejor oportunidad o controlar el agente con tu voz.
       </p>
 
       {voiceSupported && (

@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { IBKRClient } from "./ibkr-client";
 import { logger } from "./logger";
 import { analyzeMarketWithAI, type AIMarketAssessment } from "./ai-market-analyst";
-
+import { prepareAITradingPlan, OPEN_COMMISSION_USD, CLOSE_COMMISSION_USD, ROUND_TRIP_COMMISSION_USD } from "./ai-trading-orchestrator";
 
 // Technical indicator calculations (pure math, no external library dependency issues)
 function calcSMA(prices: number[], period: number): number | null {
@@ -620,65 +620,11 @@ export function getWatchlistSymbols(): string[] {
   return SYMBOLS;
 }
 
-// Simulated positions store
-const positionsCache: Map<string, {
-  id: string; symbol: string; quantity: number; avgCost: number; assetType: "STK";
-}> = new Map();
-
-export function getSimulatedPositions() {
-  // Initialize some paper trading positions if empty
-  if (positionsCache.size === 0) {
-    const defaultPositions = [
-      { symbol: "AAPL", quantity: 50, avgCost: 198.5 },
-      { symbol: "MSFT", quantity: 20, avgCost: 400.25 },
-      { symbol: "NVDA", quantity: 80, avgCost: 115.0 },
-      { symbol: "SPY", quantity: 30, avgCost: 530.0 },
-    ];
-    for (const p of defaultPositions) {
-      positionsCache.set(p.symbol, { id: uuidv4(), ...p, assetType: "STK" });
-    }
-  }
-
-  return Array.from(positionsCache.values()).map(pos => {
-    const market = getMarketDataForSymbol(pos.symbol);
-    const marketValue = pos.quantity * market.price;
-    const cost = pos.quantity * pos.avgCost;
-    const unrealizedPnl = marketValue - cost;
-    const unrealizedPnlPct = (unrealizedPnl / cost) * 100;
-    return {
-      ...pos,
-      currentPrice: market.price,
-      marketValue: parseFloat(marketValue.toFixed(2)),
-      unrealizedPnl: parseFloat(unrealizedPnl.toFixed(2)),
-      unrealizedPnlPct: parseFloat(unrealizedPnlPct.toFixed(3)),
-      currency: "USD",
-      dayPnl: parseFloat((market.change * pos.quantity).toFixed(2)),
-    };
-  });
-}
-
-export function addPosition(symbol: string, quantity: number, price: number): void {
-  const existing = positionsCache.get(symbol);
-  if (existing) {
-    const newQty = existing.quantity + quantity;
-    const newCost = (existing.avgCost * existing.quantity + price * quantity) / newQty;
-    existing.quantity = newQty;
-    existing.avgCost = newCost;
-  } else {
-    positionsCache.set(symbol, { id: uuidv4(), symbol, quantity, avgCost: price, assetType: "STK" });
-  }
-}
-
-export function removePosition(symbol: string, quantity: number): void {
-  const existing = positionsCache.get(symbol);
-  if (!existing) return;
-  existing.quantity -= quantity;
-  if (existing.quantity <= 0) positionsCache.delete(symbol);
-}
+// No local/simulated positions.
+// All positions must come directly from the connected IBKR account.
 
 // ─── Autonomous trading loop ───────────────────────────────────────────────
 
-const TRADE_SYMBOLS = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "SPY", "QQQ"];
 let agentLoopTimer: ReturnType<typeof setTimeout> | null = null;
 
 function parseBrokerAmount(value: unknown): number {
@@ -699,251 +645,198 @@ function pickBrokerAmount(
   return 0;
 }
 
-const OPEN_COMMISSION_USD = 0.35;
-const CLOSE_COMMISSION_USD = 0.35;
-const ROUND_TRIP_COMMISSION_USD = OPEN_COMMISSION_USD + CLOSE_COMMISSION_USD;
-const MIN_EXPECTED_PROFIT_MULTIPLIER = 1.25;
 
-function calculateOrderQuantity(capital: number, price: number, fractional: boolean): number {
-  if (!Number.isFinite(capital) || capital <= 0 || !Number.isFinite(price) || price <= 0) return 0;
-  // Reserve both sides of the round trip before sizing. Never use Math.max(1):
-  // that was the bug that turned a $4 account into 100+ share orders.
-  const investableCapital = capital - ROUND_TRIP_COMMISSION_USD;
-  if (investableCapital <= 0) return 0;
-  const raw = (investableCapital * 0.95) / price;
-  if (fractional) return Math.floor(raw * 10_000) / 10_000;
-  return Math.floor(raw);
-}
-
-const lastOrderAtBySymbol = new Map<string, number>();
-const MIN_TRADE_INTERVAL_MS = 5 * 60_000;
 
 async function runAgentCycle(): Promise<void> {
   try {
     const state = await getAgentState();
     if (state.state !== "running") return;
 
-    // Get active strategies
-    const strategies = await db.select().from(strategiesTable).where(eq(strategiesTable.enabled, true));
-    if (strategies.length === 0) {
-      await addLog("info", "agent", "No active strategies — enable a strategy to start trading");
-      return;
-    }
+    await db.update(agentConfigTable)
+      .set({ updatedAt: new Date() })
+      .where(eq(agentConfigTable.id, "singleton"));
 
-    const [riskRows, ibkrRows] = await Promise.all([
-      db.select().from(riskSettingsTable).where(eq(riskSettingsTable.id, "singleton")),
-      db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton")),
-    ]);
-    const risk = riskRows[0];
-    const ibkrCfg = ibkrRows[0];
-    const capitalLimit = Number(risk?.capitalAllocationUsd ?? 4);
-    const fractionalShares = risk?.fractionalSharesEnabled ?? true;
+    // The AI owns strategy selection and risk construction. The old loop required
+    // a pre-enabled strategy and randomly selected one; that is intentionally gone.
+    await addLog("info", "agent", "Agentes IA iniciando análisis autónomo: capital → riesgo → histórico → web → estrategia → orden");
 
-    if (!Number.isFinite(capitalLimit) || capitalLimit <= 0) {
-      await addLog("warning", "risk", "Agente detenido: el capital objetivo debe ser mayor que $0");
-      return;
-    }
+    const plan = await prepareAITradingPlan();
+    const selected = plan.candidates.find(c => c.symbol === plan.decision.symbol);
 
-    const isBrokerConnected = !!(
-      ibkrCfg?.connected &&
-      ibkrCfg.gatewayUrl &&
-      (ibkrCfg.mode === "live" || ibkrCfg.gatewayUrl !== "https://localhost:5000")
+    await addLog("info", "risk",
+      `Gestión de riesgo generada por IA: capital $${plan.risk.capitalUsd.toFixed(2)} | ` +
+      `máx. posiciones ${plan.risk.maxOpenPositions} | posición máx. ${plan.risk.maxPositionSizePct}% | ` +
+      `SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}% | umbral ${(plan.risk.minimumProbability * 100).toFixed(0)}%`,
+      undefined,
+      { risk: plan.risk },
     );
-    const isLiveMode = ibkrCfg?.mode === "live";
-    let ibkrClient: IBKRClient | null = null;
-    let cycleBudget = capitalLimit;
-    let buyingPower = capitalLimit;
-    const brokerPositions = new Map<string, number>();
 
-    if (isBrokerConnected) {
-      try {
-        ibkrClient = new IBKRClient(ibkrCfg.gatewayUrl, ibkrCfg.accountId);
-        const [summary, positions] = await Promise.all([
-          ibkrClient.getAccountSummary(),
-          ibkrClient.getPositions(),
-        ]);
-        buyingPower = pickBrokerAmount(summary, "buyingpower", "availablefunds", "totalcashvalue");
-        if (buyingPower <= 0) {
-          await addLog("warning", "risk", "Operación omitida: IBKR no reportó poder de compra disponible");
-          return;
-        }
-        cycleBudget = Math.min(capitalLimit, buyingPower);
-        for (const position of positions) {
-          const symbol = position.ticker ?? position.contractDesc;
-          if (symbol) brokerPositions.set(symbol, Number(position.position) || 0);
-        }
-      } catch (err) {
-        logger.error({ err }, "Unable to read IBKR account before agent cycle");
-        await addLog("error", "ibkr", `Operación omitida: no se pudo leer saldo o posiciones de IBKR — ${err instanceof Error ? err.message : String(err)}`);
+    await addLog("signal", "strategy",
+      `Veredicto IA: ${plan.decision.decision} | ${plan.decision.symbol} ${plan.decision.side} | ` +
+      `probabilidad ${(plan.decision.probability * 100).toFixed(1)}% | estrategia ${plan.decision.strategyName}`,
+      plan.decision.symbol,
+      { decision: plan.decision, selectedCandidate: selected ? { historicalWinProbability: selected.historicalWinProbability, samples: selected.conditionalSamples } : null },
+    );
+
+    if (
+        plan.decision.decision !== "TRADE" ||
+        !selected ||
+        (plan.decision.side !== "BUY" && plan.decision.side !== "SELL")
+      ) {
+        await addLog("info", "risk", `No se envió orden: ${plan.decision.reasoning}`);
         return;
       }
-    } else if (isLiveMode) {
-      // LIVE must never silently fall back to the local paper simulator.
-      await addLog("error", "ibkr", "Operación omitida: el modo LIVE no está conectado al gateway de IBKR");
+
+    // Hard quantitative gate. AI cannot bypass these checks.
+    const blendedProbability = Math.min(1, 0.75 * selected.historicalWinProbability + 0.25 * plan.decision.probability);
+    if (selected.conditionalSamples < 20 || blendedProbability < plan.risk.minimumProbability) {
+      await addLog("info", "risk", `NO TRADE: probabilidad combinada ${(blendedProbability * 100).toFixed(1)}% < ${(plan.risk.minimumProbability * 100).toFixed(0)}% o evidencia insuficiente`, selected.symbol);
       return;
     }
 
-    // Analyze 2 symbols per cycle, sharing one capital budget. A broker-connected
-    // paper account uses the exact same real data path as LIVE.
-    const shuffled = [...TRADE_SYMBOLS].sort(() => Math.random() - 0.5).slice(0, 2);
-    let remainingBudget = cycleBudget;
-
-    for (const symbol of shuffled) {
-      let market;
-      try {
-        market = ibkrClient
-          ? await getMarketDataFromIBKR(symbol, ibkrClient)
-          : getMarketDataForSymbol(symbol);
-      } catch (err) {
-        await addLog("error", "ibkr", `Datos reales no disponibles para ${symbol}; operación omitida — ${err instanceof Error ? err.message : String(err)}`, symbol);
-        continue;
-      }
-
-      // Evaluate past trade performance before generating new signal
-      updateStrategyPerformance(symbol, market.price);
-
-      const signal = await generateSignalWithAI(market.indicators, market.price, symbol, {
-        changePct: market.changePct,
-        volume: market.volume,
-      });
-      const weights = getStrategyWeights();
-      const topWeight = Math.max(...Object.values(weights));
-      const leadKey = (Object.entries(weights).find(([, v]) => v === topWeight)?.[0] ?? "rsi") as keyof typeof weights;
-
-      await addLog("signal", "strategy",
-        `[${signal.leadStrategy.toUpperCase()}] ${symbol}: ${signal.type.toUpperCase()} — ${signal.reason}`,
-        symbol, { confidence: signal.confidence, strength: signal.strength, weights }
-      );
-
-      // Execute trade if signal is actionable
-      if (signal.type !== "hold" && signal.confidence >= 0.6) {
-        const strategy = strategies[Math.floor(Math.random() * strategies.length)];
-        const side = signal.type;
-        const lastOrderAt = lastOrderAtBySymbol.get(symbol) ?? 0;
-        if (Date.now() - lastOrderAt < MIN_TRADE_INTERVAL_MS) {
-          await addLog("info", "risk", `Operación omitida en ${symbol}: intervalo mínimo entre operaciones aún no cumplido`, symbol);
-          continue;
-        }
-
-        const brokerPosition = brokerPositions.get(symbol);
-        const simulatedPosition = positionsCache.get(symbol)?.quantity ?? 0;
-        const availablePosition = isBrokerConnected ? (brokerPosition ?? 0) : simulatedPosition;
-        if (side === "sell" && availablePosition <= 0) {
-          await addLog("info", "risk", `Sin posición en ${symbol} — venta omitida`, symbol);
-          continue;
-        }
-
-        const quantity = side === "sell"
-          ? (fractionalShares
-            ? Math.abs(availablePosition)
-            : Math.floor(Math.abs(availablePosition)))
-          : calculateOrderQuantity(remainingBudget, market.price, fractionalShares);
-        const tradeQty = side === "sell"
-          ? Math.min(quantity, Math.abs(availablePosition))
-          : quantity;
-        if (tradeQty <= 0) continue;
-
-        if (side === "buy") {
-          const maxNotional = Math.min(
-            remainingBudget,
-            buyingPower * (Number(risk?.maxPositionSizePct ?? 10) / 100),
-          );
-          if (tradeQty * market.price > maxNotional + 0.0001) {
-            await addLog("info", "risk", `Compra omitida en ${symbol}: supera el tamaño máximo de posición`, symbol);
-            continue;
-          }
-          const expectedGrossProfit = tradeQty * market.price * (Number(risk?.takeProfitDefault ?? 4) / 100);
-          if (expectedGrossProfit < ROUND_TRIP_COMMISSION_USD * MIN_EXPECTED_PROFIT_MULTIPLIER) {
-            await addLog("info", "risk", `Compra omitida en ${symbol}: beneficio esperado no cubre comisiones de apertura/cierre`, symbol, {
-              expectedGrossProfit,
-              roundTripCommission: ROUND_TRIP_COMMISSION_USD,
-            });
-            continue;
-          }
-        }
-
-        let orderStatus: "filled" | "pending" = "pending";
-        let ibkrOrderId: number | undefined;
-
-        if (ibkrClient && ibkrCfg) {
-          try {
-            const contract = await ibkrClient.searchContract(symbol);
-            if (contract) {
-              const result = await ibkrClient.placeOrder({
-                conid: contract.conid,
-                orderType: "MKT",
-                side: side === "buy" ? "BUY" : "SELL",
-                quantity: tradeQty,
-                tif: "DAY",
-                referrer: "AEGIS-Agent",
-              });
-              if (result.replyId && !result.orderId) {
-                await ibkrClient.confirmOrderReply(result.replyId);
-              }
-              ibkrOrderId = result.orderId;
-              orderStatus = "pending"; // IBKR fills asynchronously
-              await db.insert(ordersTable).values({
-                id: String(result.orderId ?? uuidv4()),
-                symbol,
-                side,
-                quantity: tradeQty,
-                orderType: "market",
-                status: "pending",
-                agentGenerated: true,
-                strategyId: strategy.id,
-              });
-              await addLog("trade", "order",
-                `LIVE ${side === "buy" ? "COMPRA" : "VENTA"} ${tradeQty} ${symbol} @ mercado — enviado a IBKR [confianza: ${(signal.confidence * 100).toFixed(0)}%]`,
-                symbol, { ibkrOrderId, side, quantity: tradeQty, strategyId: strategy.id, leadStrategy: signal.leadStrategy }
-              );
-              if (side === "buy") remainingBudget = Math.max(0, remainingBudget - tradeQty * market.price);
-            } else {
-              await addLog("info", "agent", `Contrato no encontrado en IBKR para ${symbol} — orden omitida`, symbol);
-              continue;
-            }
-          } catch (err) {
-            logger.error({ err, symbol }, "IBKR live order placement failed in agent loop");
-            await addLog("error", "order", `Error al enviar orden LIVE a IBKR para ${symbol}: ${err instanceof Error ? err.message : String(err)}`, symbol);
-            continue;
-          }
-        } else {
-          // Paper mode: simulate immediate fill
-          orderStatus = "filled";
-          const orderId = uuidv4();
-          await db.insert(ordersTable).values({
-            id: orderId, symbol, side, quantity: tradeQty, orderType: "market",
-            status: "filled", filledPrice: market.price, filledQuantity: tradeQty,
-            filledAt: new Date(), agentGenerated: true, strategyId: strategy.id,
-          });
-          if (side === "buy") addPosition(symbol, tradeQty, market.price);
-          else removePosition(symbol, tradeQty);
-          if (side === "buy") remainingBudget = Math.max(0, remainingBudget - tradeQty * market.price);
-          await addLog("trade", "order",
-            `[PAPER] ${side === "buy" ? "COMPRA" : "VENTA"} ${tradeQty} ${symbol} @ $${market.price.toFixed(2)} — ${strategy.name} [confianza: ${(signal.confidence * 100).toFixed(0)}%]`,
-            symbol, { side, quantity: tradeQty, price: market.price, strategyId: strategy.id, leadStrategy: signal.leadStrategy }
-          );
-        }
-
-        // Track trade for performance evaluation
-        lastTradePrice.set(symbol, { price: market.price, side, leadStrategy: signal.leadStrategy });
-        lastOrderAtBySymbol.set(symbol, Date.now());
-
-        await db.update(agentConfigTable)
-          .set({ tradesCount: (state.tradesCount ?? 0) + 1, updatedAt: new Date() })
-          .where(eq(agentConfigTable.id, "singleton"));
-      }
+    const [ibkrRows, riskRows] = await Promise.all([
+      db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton")),
+      db.select().from(riskSettingsTable).where(eq(riskSettingsTable.id, "singleton")),
+    ]);
+    const ibkrCfg = ibkrRows[0];
+    const risk = riskRows[0];
+    if (!ibkrCfg?.connected || !ibkrCfg.gatewayUrl) {
+      await addLog("error", "ibkr", "NO TRADE: IBKR no está conectado; el agente no usa simulación local cuando el objetivo es operar automáticamente");
+      return;
     }
+
+    const client = new IBKRClient(ibkrCfg.gatewayUrl, ibkrCfg.accountId);
+    const contract = await client.searchContract(selected.symbol);
+    if (!contract) {
+      await addLog("warning", "ibkr", `NO TRADE: no se encontró contrato para ${selected.symbol}`, selected.symbol);
+      return;
+    }
+
+    const notionalCap = Math.min(
+      plan.risk.capitalPerCycleUsd,
+      plan.risk.buyingPowerUsd,
+      plan.risk.capitalPerCycleUsd * (Number(risk?.maxPositionSizePct ?? plan.risk.maxPositionSizePct) / 100),
+    );
+    const investable = notionalCap - ROUND_TRIP_COMMISSION_USD;
+    if (investable <= 0) {
+      await addLog("info", "risk", `NO TRADE: capital insuficiente después de reservar $${ROUND_TRIP_COMMISSION_USD.toFixed(2)} de comisiones`, selected.symbol);
+      return;
+    }
+    const quantity = Math.floor(((investable * 0.98) / selected.price) * 10_000) / 10_000;
+    if (quantity <= 0) {
+      await addLog("info", "risk", `NO TRADE: no se pudo calcular cantidad fraccionaria válida para ${selected.symbol}`, selected.symbol);
+      return;
+    }
+
+    // Expected value is recalculated from historical evidence rather than trusting
+    // the language model's arithmetic.
+    const expectedMovePct = Math.max(0, selected.averageForward5dPct);
+    const expectedGrossProfit = notionalCap * (expectedMovePct / 100);
+    const expectedNetProfit = blendedProbability * expectedGrossProfit - (1 - blendedProbability) * (notionalCap * plan.risk.stopLossPct / 100) - ROUND_TRIP_COMMISSION_USD;
+    if (expectedNetProfit <= 0) {
+      await addLog("info", "risk", `NO TRADE: expectativa neta calculada = $${expectedNetProfit.toFixed(4)} después de comisiones`, selected.symbol);
+      return;
+    }
+
+    const entry = selected.price;
+    const isBuy = plan.decision.side === "BUY";
+    const brokerSide = isBuy ? "BUY" : "SELL";
+    const dbSide = isBuy ? "buy" : "sell";
+
+    // BUY: SL below entry / TP above entry.
+    // SELL: SL above entry / TP below entry.
+    const stopLossPrice = Number((
+      isBuy
+        ? entry * (1 - plan.decision.stopLossPct / 100)
+        : entry * (1 + plan.decision.stopLossPct / 100)
+    ).toFixed(4));
+
+    const takeProfitPrice = Number((
+      isBuy
+        ? entry * (1 + plan.decision.takeProfitPct / 100)
+        : entry * (1 - plan.decision.takeProfitPct / 100)
+    ).toFixed(4));
+
+    const result = await client.placeBracketOrder({
+      conid: contract.conid,
+      orderType: "MKT",
+      side: brokerSide,
+      quantity,
+      tif: "GTC",
+      referrer: "AEGIS-AI",
+      takeProfitPrice,
+      stopLossPrice,
+    });
+
+    let confirmedOrderId = result.orderId;
+
+    if (result.replyId && !confirmedOrderId) {
+      const confirmation = await client.confirmOrderReply(result.replyId);
+      confirmedOrderId = confirmation.orderId;
+    }
+
+    // Nunca inventar un orderId.
+    if (!confirmedOrderId) {
+      throw new Error(
+        "IBKR no devolvió un orderId después de enviar/confirmar la orden autónoma."
+      );
+    }
+
+    const orderId = String(confirmedOrderId);
+
+    await db.insert(ordersTable).values({
+      id: orderId,
+      symbol: selected.symbol,
+      side: dbSide,
+      quantity,
+      orderType: "market",
+      status: "pending",
+      agentGenerated: true,
+      strategyId: null,
+      stopPrice: stopLossPrice,
+      limitPrice: takeProfitPrice,
+    });
+
+    await addLog("trade", "order",
+      `ORDEN IA ENVIADA: ${brokerSide} ${quantity} ${selected.symbol} | prob ${(blendedProbability * 100).toFixed(1)}% | ` +
+      `TP $${takeProfitPrice} | SL $${stopLossPrice} | EV neta $${expectedNetProfit.toFixed(4)} | ` +
+      `comisiones reservadas $${ROUND_TRIP_COMMISSION_USD.toFixed(2)}`,
+      selected.symbol,
+      {
+        ibkrOrderId: confirmedOrderId,
+        strategy: plan.decision.strategyName,
+        probability: blendedProbability,
+        expectedNetProfit,
+        openCommission: OPEN_COMMISSION_USD,
+        closeCommission: CLOSE_COMMISSION_USD,
+        quantity,
+        entry,
+        side: brokerSide,
+        takeProfitPrice,
+        stopLossPrice,
+      },
+    );
+
+    await db.update(agentConfigTable)
+      .set({ tradesCount: (state.tradesCount ?? 0) + 1, updatedAt: new Date() })
+      .where(eq(agentConfigTable.id, "singleton"));
   } catch (err) {
-    logger.error({ err }, "Agent cycle error");
+    logger.error({ err }, "Autonomous AI agent cycle failed");
+    await addLog("error", "agent", `Fallo del ciclo IA: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
 export function startAgentLoop(): void {
   const tick = async () => {
     await runAgentCycle();
-    agentLoopTimer = setTimeout(tick, 30_000); // every 30 seconds
+    // Full autonomous scan (IBKR history + web research + AI strategy/risk) is
+    // intentionally every 5 minutes. IBKR bracket orders protect open trades
+    // between scans, so we do not repeatedly submit the same entry every 30s.
+    agentLoopTimer = setTimeout(tick, 5 * 60_000);
   };
   if (!agentLoopTimer) {
-    agentLoopTimer = setTimeout(tick, 5_000); // first run after 5s
+    // Give the server a moment to finish startup; the first autonomous pass may
+    // take several minutes because it deliberately performs real research.
+    agentLoopTimer = setTimeout(tick, 5_000);
   }
 }

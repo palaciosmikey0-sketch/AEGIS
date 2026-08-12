@@ -12,7 +12,7 @@ import {
   CancelOrderParams,
   CancelOrderResponse,
 } from "@workspace/api-zod";
-import { getSimulatedPositions, getMarketDataForSymbol, addLog } from "../lib/agent-engine";
+import { getMarketDataForSymbol, addLog } from "../lib/agent-engine";
 import { IBKRClient } from "../lib/ibkr-client";
 
 const router: IRouter = Router();
@@ -103,27 +103,11 @@ router.get("/account/summary", async (req, res): Promise<void> => {
     return;
   }
 
-  // Pure local paper simulation, only when no IBKR gateway is configured.
-  const positions = getSimulatedPositions();
-  const totalMarketValue = positions.reduce((sum, p) => sum + p.marketValue, 0);
-  const cashBalance = 1_000_000.00;
-  const totalValue = cashBalance + totalMarketValue;
-  const totalPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
-  const dayPnl = positions.reduce((sum, p) => sum + (p.dayPnl ?? 0), 0);
-
-  res.json(GetAccountSummaryResponse.parse({
-    accountId: accountId || "DU_PAPER",
-    totalValue: parseFloat(totalValue.toFixed(2)),
-    cashBalance: parseFloat(cashBalance.toFixed(2)),
-    buyingPower: parseFloat((cashBalance * 4).toFixed(2)),
-    dayPnl: parseFloat(dayPnl.toFixed(2)),
-    totalPnl: parseFloat(totalPnl.toFixed(2)),
-    dayPnlPct: parseFloat(((dayPnl / (totalValue - dayPnl || 1)) * 100).toFixed(3)),
-    totalPnlPct: parseFloat(((totalPnl / (totalValue - totalPnl || 1)) * 100).toFixed(3)),
-    currency: "USD",
-    connected: true,
-    marginUsed: parseFloat((totalMarketValue * 0.3).toFixed(2)),
-  }));
+  // Never fabricate account balances.
+  // Paper and live accounts must both come from the real IBKR Gateway.
+  res.status(503).json({
+    error: "IBKR no está conectado/autenticado. No se muestran datos simulados."
+  });
 });
 
 // ── Positions ────────────────────────────────────────────────────────────────
@@ -171,7 +155,11 @@ router.get("/account/positions", async (req, res): Promise<void> => {
   }
 
   // Pure local paper simulation, only when no IBKR gateway is configured.
-  res.json(GetPositionsResponse.parse(getSimulatedPositions()));
+  // NEVER fabricate positions.
+  // Paper and live accounts must both come directly from IBKR.
+  res.status(503).json({
+    error: "IBKR no está conectado/autenticado. No se muestran posiciones simuladas."
+  });
 });
 
 // ── Orders list ──────────────────────────────────────────────────────────────
@@ -260,12 +248,18 @@ router.post("/orders", async (req, res): Promise<void> => {
     res.status(503).json({ error: "Orden rechazada: el modo LIVE está configurado pero IBKR no está conectado." });
     return;
   } else {
-    // No gateway connection — pure local simulation, fill market orders immediately
-    if (orderType === "market") {
-      filledPrice = market.price;
-      filledAt = new Date();
-      status = "filled";
-    }
+    // Nunca ejecutar órdenes localmente.
+    // Paper y Live deben pasar siempre por IBKR.
+    await addLog(
+      "error",
+      "order",
+      `Orden rechazada: IBKR no está conectado para ${symbol}`,
+      symbol
+    );
+    res.status(503).json({
+      error: "Orden rechazada: IBKR no está conectado. No se ejecutan órdenes simuladas."
+    });
+    return;
   }
 
   const orderId = uuidv4();

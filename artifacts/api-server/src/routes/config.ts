@@ -75,22 +75,103 @@ router.post("/config/ibkr/test", async (req, res): Promise<void> => {
   const config = await ensureIBKRConfig();
   const start = Date.now();
 
-  // Paper mode: simulated test (no gateway required)
-  if (config.mode === "paper") {
-    await new Promise(r => setTimeout(r, 200 + Math.random() * 300));
+ // Paper y Live: si existe un gateway configurado, verificar la conexión REAL.
+// Paper NO significa simulación local. La cuenta Paper de IBKR debe consultarse
+// directamente cuando hay un gateway disponible.
+if (config.gatewayUrl) {
+  try {
+    const client = new IBKRClient(config.gatewayUrl, config.accountId);
+    const authStatus = await client.checkAuthStatus();
     const latencyMs = Date.now() - start;
+
+    if (!authStatus.authenticated) {
+      await db.update(ibkrConfigTable)
+        .set({ connected: false })
+        .where(eq(ibkrConfigTable.id, "singleton"));
+
+      await addLog(
+        "warning",
+        "ibkr",
+        `IBKR gateway alcanzado pero sesión no autenticada — ${config.gatewayUrl}`
+      );
+
+      res.json(TestIBKRConnectionResponse.parse({
+        success: false,
+        message: `Gateway alcanzado pero sesión no autenticada. Abre ${config.gatewayUrl} en tu navegador e inicia sesión con IBKR.`,
+        latencyMs,
+        accountInfo: {
+          accountId: config.accountId,
+          currency: "USD",
+          type: config.mode,
+        },
+      }));
+      return;
+    }
+
+    // Confirmar que IBKR realmente reconoce la cuenta.
+    const accounts = await client.getAccounts().catch(() => []);
+
+    const resolvedAccount =
+      accounts.find((account) => account === config.accountId) ??
+      accounts[0] ??
+      config.accountId;
+
     await db.update(ibkrConfigTable)
-      .set({ connected: true, lastConnected: new Date() })
+      .set({
+        connected: true,
+        lastConnected: new Date(),
+        accountId: resolvedAccount,
+      })
       .where(eq(ibkrConfigTable.id, "singleton"));
-    await addLog("info", "ibkr", `IBKR paper mode test OK — latency ${latencyMs}ms`);
+
+    await addLog(
+      "info",
+      "ibkr",
+      `IBKR ${config.mode} conectado correctamente — cuenta ${resolvedAccount}, latency ${latencyMs}ms`
+    );
+
     res.json(TestIBKRConnectionResponse.parse({
       success: true,
-      message: "Modo Paper — simulación activa, sin conexión real requerida.",
+      message: `Conexión IBKR ${config.mode} verificada correctamente mediante el gateway.`,
       latencyMs,
-      accountInfo: { accountId: config.accountId || "DU_PAPER", currency: "USD", type: "paper" },
+      accountInfo: {
+        accountId: resolvedAccount,
+        currency: "USD",
+        type: config.mode,
+      },
+    }));
+    return;
+
+  } catch (error) {
+    const latencyMs = Date.now() - start;
+
+    await db.update(ibkrConfigTable)
+      .set({ connected: false })
+      .where(eq(ibkrConfigTable.id, "singleton"));
+
+    await addLog(
+      "error",
+      "ibkr",
+      `Error verificando conexión IBKR: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+
+    res.json(TestIBKRConnectionResponse.parse({
+      success: false,
+      message: `No se pudo verificar la conexión con IBKR: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      latencyMs,
+      accountInfo: {
+        accountId: config.accountId,
+        currency: "USD",
+        type: config.mode,
+      },
     }));
     return;
   }
+}
 
   // Live mode: real connection to IBKR Client Portal Gateway
   try {

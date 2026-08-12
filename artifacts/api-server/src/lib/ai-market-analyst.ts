@@ -26,27 +26,57 @@ interface MarketContext {
 }
 
 const CACHE_TTL_MS = 5 * 60_000;
-const PROVIDER_COOLDOWN_MS = 15 * 60_000;
-const assessmentCache = new Map<string, { expiresAt: number; value: AIMarketAssessment }>();
-const pendingRequests = new Map<string, Promise<AIMarketAssessment>>();
-let providerCooldownUntil = 0;
-let providerCooldownReason = "";
 
-const neutralAssessment = (reason: string): AIMarketAssessment => ({
+const assessmentCache = new Map<
+  string,
+  { expiresAt: number; value: AIMarketAssessment }
+>();
+
+const pendingRequests = new Map<
+  string,
+  Promise<AIMarketAssessment>
+>();
+
+const neutralAssessment = (
+  reason: string,
+): AIMarketAssessment => ({
   score: 0,
   confidence: 0,
   reason,
 });
 
 function parseAssessment(content: string): AIMarketAssessment {
-  const jsonText = content.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-  const parsed = JSON.parse(jsonText) as Partial<AIMarketAssessment>;
+  let cleaned = content
+    .replace(/^\s*```json\s*/i, "")
+    .replace(/\s*```\s*$/i, "")
+    .trim();
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+
+  const parsed = JSON.parse(cleaned) as {
+    score?: unknown;
+    confidence?: unknown;
+    reason?: unknown;
+  };
+
   const score = Number(parsed.score);
   const confidence = Number(parsed.confidence);
-  const reason = typeof parsed.reason === "string" ? parsed.reason.trim() : "";
+  const reason =
+    typeof parsed.reason === "string"
+      ? parsed.reason.trim()
+      : "";
 
-  if (!Number.isFinite(score) || !Number.isFinite(confidence) || !reason) {
-    throw new Error("La respuesta de IA no contiene un análisis válido");
+  if (
+    !Number.isFinite(score) ||
+    !Number.isFinite(confidence) ||
+    !reason
+  ) {
+    throw new Error("Respuesta IA inválida");
   }
 
   return {
@@ -56,87 +86,326 @@ function parseAssessment(content: string): AIMarketAssessment {
   };
 }
 
-/**
- * Uses the user's OpenAI key only to score the supplied market context.
- * The model receives no trading tools and can never place or modify orders.
- * It must not invent news: this is a quantitative context assessment, not a
- * news feed. A missing key or failed request produces a neutral contribution.
- */
+function buildPrompt(
+  symbol: string,
+  context: MarketContext,
+): string {
+  return [
+    "Eres un analista cuantitativo de un sistema de trading.",
+    "",
+    "Analiza únicamente los datos numéricos proporcionados.",
+    "No inventes noticias, eventos ni información externa.",
+    "",
+    "Evalúa la dirección y fortaleza probable del movimiento.",
+    "",
+    "score:",
+    "-3 = muy bajista",
+    "-2 = bajista",
+    "-1 = ligeramente bajista",
+    "0 = neutral",
+    "1 = ligeramente alcista",
+    "2 = alcista",
+    "3 = muy alcista",
+    "",
+    "confidence debe estar entre 0 y 1.",
+    "",
+    "Si los datos son insuficientes o contradictorios:",
+    "score = 0",
+    "confidence = 0",
+    "",
+    "Devuelve EXCLUSIVAMENTE JSON válido.",
+    "",
+    `Símbolo: ${symbol}`,
+    "",
+    "Datos de mercado:",
+    JSON.stringify(context),
+  ].join("\n");
+}
+
+async function analyzeWithOpenAI(
+  symbol: string,
+  context: MarketContext,
+  apiKey: string,
+): Promise<AIMarketAssessment> {
+  const response = await fetch(
+    "https://api.openai.com/v1/responses",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model:
+          process.env.OPENAI_AGENT_MODEL || "gpt-5.1",
+        store: false,
+        input: [
+          {
+            role: "system",
+            content: [
+              {
+                type: "input_text",
+                text:
+                  "Analiza los datos cuantitativos entregados y responde exclusivamente JSON válido.",
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: buildPrompt(symbol, context),
+              },
+            ],
+          },
+        ],
+        text: {
+          format: {
+            type: "json_schema",
+            name: "market_assessment",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                score: {
+                  type: "number",
+                },
+                confidence: {
+                  type: "number",
+                },
+                reason: {
+                  type: "string",
+                },
+              },
+              required: [
+                "score",
+                "confidence",
+                "reason",
+              ],
+            },
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+
+    throw new Error(
+      `OpenAI Responses API ${response.status}: ${errorText.slice(0, 500)}`,
+    );
+  }
+
+  const payload = (await response.json()) as {
+    output_text?: string;
+  };
+
+  if (!payload.output_text) {
+    throw new Error("OpenAI devolvió respuesta vacía");
+  }
+
+  return parseAssessment(payload.output_text);
+}
+
+async function analyzeWithGemini(
+  symbol: string,
+  context: MarketContext,
+  apiKey: string,
+): Promise<AIMarketAssessment> {
+  const model =
+    process.env.GEMINI_MODEL ||
+    "gemini-3.1-flash-lite";
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: buildPrompt(symbol, context),
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              score: {
+                type: "NUMBER",
+              },
+              confidence: {
+                type: "NUMBER",
+              },
+              reason: {
+                type: "STRING",
+              },
+            },
+            required: [
+              "score",
+              "confidence",
+              "reason",
+            ],
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+
+    throw new Error(
+      `Gemini API ${response.status}: ${errorText.slice(0, 500)}`,
+    );
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          text?: string;
+        }>;
+      };
+    }>;
+  };
+
+  const text = data.candidates?.[0]?.content?.parts
+    ?.map((part) => part.text || "")
+    .join("")
+    .trim();
+
+  if (!text) {
+    throw new Error("Gemini no devolvió texto");
+  }
+
+  return parseAssessment(text);
+}
+
 export async function analyzeMarketWithAI(
   symbol: string,
   context: MarketContext,
 ): Promise<AIMarketAssessment> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return neutralAssessment("Análisis IA no disponible: falta OPENAI_API_KEY");
-  if (providerCooldownUntil > Date.now()) {
-    return neutralAssessment(providerCooldownReason || "Análisis IA en pausa temporal");
+  const cached = assessmentCache.get(symbol);
+
+  if (
+    cached &&
+    cached.expiresAt > Date.now()
+  ) {
+    return cached.value;
   }
 
-  const cached = assessmentCache.get(symbol);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  const existing = pendingRequests.get(symbol);
 
-  const existingRequest = pendingRequests.get(symbol);
-  if (existingRequest) return existingRequest;
+  if (existing) {
+    return existing;
+  }
 
-  const request = (async (): Promise<AIMarketAssessment> => {
-    try {
-      const response = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "gpt-5-mini",
-          max_completion_tokens: 220,
-          response_format: { type: "json_object" },
-          messages: [
-            {
-              role: "system",
-              content: [
-                "Eres un analista cuantitativo conservador.",
-                "Analiza únicamente los datos numéricos proporcionados; no inventes noticias, eventos ni precios.",
-                "Devuelve exclusivamente JSON con score entre -3 y 3, confidence entre 0 y 1 y reason breve en español.",
-                "score positivo favorece compra, negativo favorece venta. Si los datos son insuficientes o contradictorios, usa score 0 y confidence baja.",
-              ].join(" "),
-            },
-            {
-              role: "user",
-              content: JSON.stringify({ symbol, ...context }),
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(8_000),
-      });
+  const request = (async () => {
+    const geminiKey =
+      process.env.GEMINI_API_KEY;
 
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        if (response.status === 401 || response.status === 429) {
-          providerCooldownUntil = Date.now() + PROVIDER_COOLDOWN_MS;
-          providerCooldownReason = response.status === 429
-            ? "Análisis IA pausado 15 minutos: OpenAI no tiene créditos disponibles"
-            : "Análisis IA pausado 15 minutos: la clave de OpenAI no fue aceptada";
-        }
-        throw new Error(`OpenAI respondió ${response.status}: ${body.slice(0, 180)}`);
+    const openAIKey =
+      process.env.OPENAI_API_KEY;
+
+    /*
+     * PRIORIDAD 1: GEMINI
+     *
+     * Gemini es nuestro proveedor principal mientras
+     * OpenAI no tenga créditos.
+     */
+    if (geminiKey) {
+      try {
+        const value =
+          await analyzeWithGemini(
+            symbol,
+            context,
+            geminiKey,
+          );
+
+        assessmentCache.set(symbol, {
+          expiresAt:
+            Date.now() + CACHE_TTL_MS,
+          value,
+        });
+
+        logger.info(
+          { symbol },
+          "AI market assessment completed with Gemini",
+        );
+
+        return value;
+      } catch (error) {
+        logger.warn(
+          { err: error, symbol },
+          "Gemini market assessment failed; trying OpenAI",
+        );
       }
-
-      const payload = await response.json() as {
-        choices?: Array<{ message?: { content?: string | null } }>;
-      };
-      const content = payload.choices?.[0]?.message?.content;
-      if (!content) throw new Error("OpenAI devolvió una respuesta vacía");
-
-      const value = parseAssessment(content);
-      assessmentCache.set(symbol, { expiresAt: Date.now() + CACHE_TTL_MS, value });
-      return value;
-    } catch (error) {
-      logger.warn({ err: error, symbol }, "AI market assessment unavailable; using neutral score");
-      return neutralAssessment("Análisis IA temporalmente no disponible; se mantiene una postura neutral");
-    } finally {
-      pendingRequests.delete(symbol);
     }
+
+    /*
+     * PRIORIDAD 2: OPENAI
+     *
+     * Si Gemini falla, intentamos OpenAI.
+     * Si OpenAI está sin créditos, no detenemos
+     * el sistema.
+     */
+    if (openAIKey) {
+      try {
+        const value =
+          await analyzeWithOpenAI(
+            symbol,
+            context,
+            openAIKey,
+          );
+
+        assessmentCache.set(symbol, {
+          expiresAt:
+            Date.now() + CACHE_TTL_MS,
+          value,
+        });
+
+        logger.info(
+          { symbol },
+          "AI market assessment completed with OpenAI",
+        );
+
+        return value;
+      } catch (error) {
+        logger.warn(
+          { err: error, symbol },
+          "OpenAI market assessment failed",
+        );
+      }
+    }
+
+    /*
+     * Si ambos proveedores fallan, NO rompemos
+     * el ciclo del agente.
+     */
+    return neutralAssessment(
+      "Análisis IA no disponible temporalmente: Gemini y OpenAI fallaron",
+    );
   })();
 
   pendingRequests.set(symbol, request);
-  return request;
+
+  try {
+    return await request;
+  } finally {
+    pendingRequests.delete(symbol);
+  }
 }

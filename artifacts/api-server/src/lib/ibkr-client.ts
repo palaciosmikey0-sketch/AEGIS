@@ -84,66 +84,315 @@ export class IBKRClient {
   private baseUrl: string;
   private accountId: string;
 
+  // IBKR Client Portal Gateway brokerage session.
+  // IBKR requires this value as: Cookie: api=<session>
+  private session: string | null = null;
+  private sessionPromise: Promise<string | null> | null = null;
+
   constructor(gatewayUrl: string, accountId: string) {
     // Normalize: strip trailing slash
     this.baseUrl = gatewayUrl.replace(/\/$/, "") + "/v1/api";
     this.accountId = accountId;
   }
 
+  /**
+   * Obtain or refresh the IBKR brokerage session.
+   *
+   * POST /tickle returns a "session" value.
+   * That value must be sent on subsequent requests as:
+   *
+   * Cookie: api=<session>
+   */
+  private async refreshSession(): Promise<string | null> {
+    if (this.sessionPromise) {
+      return this.sessionPromise;
+    }
+
+    this.sessionPromise = (async () => {
+      try {
+        const url = `${this.baseUrl}/tickle`;
+        const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
+
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "User-Agent": "AEGIS-TradingAgent/1.0",
+        };
+
+        if (this.session) {
+          headers.Cookie = `api=${this.session}`;
+        }
+
+        const res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: "{}",
+          signal: AbortSignal.timeout(12_000),
+          // @ts-expect-error node/https agent compatibility
+          agent: isLocal ? localAgent : undefined,
+        });
+
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+
+          logger.warn(
+            { status: res.status, text },
+            "IBKR /tickle failed while refreshing brokerage session",
+          );
+
+          this.session = null;
+          return null;
+        }
+
+        const data = await res.json() as {
+          session?: string;
+          iserver?: {
+            authStatus?: {
+              authenticated?: boolean;
+              established?: boolean;
+              connected?: boolean;
+              competing?: boolean;
+              message?: string;
+            };
+          };
+        };
+
+        if (!data.session) {
+          logger.warn({ data }, "IBKR /tickle returned no brokerage session");
+          this.session = null;
+          return null;
+        }
+
+        this.session = data.session;
+
+        logger.info(
+          {
+            authenticated: data.iserver?.authStatus?.authenticated,
+            established: data.iserver?.authStatus?.established,
+            connected: data.iserver?.authStatus?.connected,
+            competing: data.iserver?.authStatus?.competing,
+          },
+          "IBKR brokerage session refreshed",
+        );
+
+        return this.session;
+      } catch (err) {
+        logger.warn({ err }, "IBKR brokerage session refresh failed");
+        this.session = null;
+        return null;
+      } finally {
+        this.sessionPromise = null;
+      }
+    })();
+
+    return this.sessionPromise;
+  }
+
+  /**
+   * Ensure that an IBKR brokerage session exists.
+   */
+  private async ensureSession(): Promise<string | null> {
+    if (this.session) {
+      return this.session;
+    }
+
+    return this.refreshSession();
+  }
+
+  /**
+   * Make an authenticated IBKR API request.
+   *
+   * All authenticated endpoints receive:
+   * Cookie: api=<session>
+   *
+   * If IBKR returns 401, the cached session is discarded,
+   * /tickle obtains a fresh session, and the request is retried once.
+   */
   private async request<T>(
     path: string,
     method: "GET" | "POST" | "DELETE" = "GET",
     body?: unknown,
+    retry = true,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
 
+    // /tickle is the endpoint used to obtain the session itself.
+    const isTickle = path === "/tickle";
+
+    let session: string | null = null;
+
+    if (!isTickle) {
+      session = await this.ensureSession();
+
+      if (!session) {
+        throw new Error(
+          `IBKR API ${method} ${path} → no brokerage session available`,
+        );
+      }
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": "AEGIS-TradingAgent/1.0",
+    };
+
+    if (session) {
+      headers.Cookie = `api=${session}`;
+    }
+
     const res = await fetch(url, {
       method,
-      headers: { "Content-Type": "application/json", "User-Agent": "AEGIS-TradingAgent/1.0" },
-      body: body ? JSON.stringify(body) : undefined,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(12_000),
-      // @ts-expect-error node-fetch agent option
+      // @ts-expect-error node/https agent compatibility
       agent: isLocal ? localAgent : undefined,
     });
 
+    if (res.status === 401 && retry && !isTickle) {
+      logger.warn(
+        { path, method },
+        "IBKR returned 401; refreshing brokerage session and retrying",
+      );
+
+      this.session = null;
+
+      const newSession = await this.refreshSession();
+
+      if (!newSession) {
+        throw new Error(
+          `IBKR API ${method} ${path} → 401 Unauthorized and session refresh failed`,
+        );
+      }
+
+      return this.request<T>(path, method, body, false);
+    }
+
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`IBKR API ${method} ${path} → ${res.status}: ${text}`);
+
+      throw new Error(
+        `IBKR API ${method} ${path} → ${res.status}: ${text}`,
+      );
     }
 
     return res.json() as Promise<T>;
   }
 
-  /** Check if the gateway session is authenticated */
-  async checkAuthStatus(): Promise<{ authenticated: boolean; competing: boolean; message?: string }> {
+  /** Check if the IBKR brokerage session is authenticated */
+  async checkAuthStatus(): Promise<{
+    authenticated: boolean;
+    competing: boolean;
+    message?: string;
+    connected?: boolean;
+    established?: boolean;
+  }> {
     try {
-      const data = await this.request<{ authenticated: boolean; competing: boolean; message?: string }>(
+      const data = await this.request<{
+        authenticated: boolean;
+        competing: boolean;
+        message?: string;
+        connected?: boolean;
+        established?: boolean;
+      }>(
         "/iserver/auth/status",
         "POST",
       );
+
       return data;
     } catch (err) {
       logger.warn({ err }, "IBKR auth status check failed");
-      return { authenticated: false, competing: false, message: String(err) };
+
+      return {
+        authenticated: false,
+        competing: false,
+        connected: false,
+        established: false,
+        message: String(err),
+      };
     }
   }
 
-  /** Reauthenticate the session */
+  /**
+   * Initialize the IBKR brokerage session.
+   *
+   * IBKR's current endpoint is /iserver/auth/ssodh/init.
+   * The old /iserver/reauthenticate endpoint is not used.
+   */
   async reauthenticate(): Promise<boolean> {
     try {
-      await this.request("/iserver/reauthenticate", "POST");
-      return true;
-    } catch {
+      const session = await this.ensureSession();
+
+      if (!session) {
+        return false;
+      }
+
+      const data = await this.request<{
+        authenticated?: boolean;
+        competing?: boolean;
+        connected?: boolean;
+        established?: boolean;
+        message?: string;
+      }>(
+        "/iserver/auth/ssodh/init",
+        "POST",
+        {
+          publish: true,
+          compete: true,
+        },
+      );
+
+      if (data.authenticated === true) {
+        logger.info(
+          {
+            authenticated: data.authenticated,
+            established: data.established,
+            connected: data.connected,
+            competing: data.competing,
+          },
+          "IBKR brokerage session authenticated",
+        );
+
+        return true;
+      }
+
+      logger.warn(
+        { data },
+        "IBKR brokerage session is not authenticated",
+      );
+
+      return false;
+    } catch (err) {
+      logger.warn(
+        { err },
+        "IBKR brokerage session initialization failed",
+      );
+
       return false;
     }
   }
 
   /** Get all accounts associated with the session */
   async getAccounts(): Promise<string[]> {
-    const data = await this.request<string[]>("/iserver/accounts");
+  const data = await this.request<
+    string[] | { accounts?: string[]; acctIds?: string[] }
+  >("/iserver/accounts");
+
+  if (Array.isArray(data)) {
     return data;
   }
+
+  if (data && Array.isArray(data.accounts)) {
+    return data.accounts;
+  }
+
+  if (data && Array.isArray(data.acctIds)) {
+    return data.acctIds;
+  }
+
+  logger.warn({ data }, "IBKR /iserver/accounts devolvió un formato inesperado");
+  return [];
+}
 
   /** Get portfolio summary for an account */
   async getAccountSummary(): Promise<Record<string, { amount: number; currency: string }>> {
@@ -211,19 +460,119 @@ export class IBKRClient {
     period = "1y",
     bar = "1d",
   ): Promise<IBKRHistoricalBar[]> {
-    const data = await this.request<{ data?: Array<Record<string, unknown>> }>(
-      `/iserver/marketdata/history?conid=${conid}&period=${period}&bar=${bar}&outsideRth=false`,
+    const path =
+      `/iserver/marketdata/history?conid=${conid}&period=${period}&bar=${bar}&outsideRth=false`;
+
+    // Client Portal can temporarily return 500/503 while its market-data
+    // service is warming up or throttling requests. Retry those transient
+    // failures before giving up on the symbol.
+    const maxAttempts = 3;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const data = await this.request<{
+          data?: Array<Record<string, unknown>>;
+        }>(path);
+
+        return (data?.data ?? [])
+          .map((item) => ({
+            t: Number(item.t ?? 0),
+            o: Number(item.o ?? 0),
+            h: Number(item.h ?? 0),
+            l: Number(item.l ?? 0),
+            c: Number(item.c ?? 0),
+            v: Number(item.v ?? 0),
+          }))
+          .filter((item) =>
+            [item.o, item.h, item.l, item.c].every(
+              (value) => Number.isFinite(value) && value > 0,
+            ),
+          );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const transient =
+          message.includes("→ 500:") ||
+          message.includes("→ 503:") ||
+          message.includes("500:") ||
+          message.includes("503:");
+
+        if (!transient || attempt === maxAttempts) {
+          throw error;
+        }
+
+        const delayMs = attempt * 1500;
+
+        logger.warn(
+          {
+            conid,
+            period,
+            bar,
+            attempt,
+            maxAttempts,
+            delayMs,
+            err: error,
+          },
+          "IBKR historical data temporarily unavailable; retrying",
+        );
+
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+
+    return [];
+  }
+
+  /**
+   * Submit a market/limit entry together with an attached take-profit and stop-loss.
+   * IBKR supports bracket orders by sending the parent with a cOID and the two
+   * children with parentId set to that same cOID. This keeps exits server-side.
+   */
+  async placeBracketOrder(req: IBKROrderRequest & { takeProfitPrice: number; stopLossPrice: number }): Promise<{ orderId?: number; message?: string; replyId?: string }> {
+    const acct = this.accountId || (await this.getAccounts())[0];
+    const cOID = `AEGIS-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const exitSide = req.side === "BUY" ? "SELL" : "BUY";
+    const orders = [
+      {
+        acctId: acct,
+        conid: req.conid,
+        cOID,
+        orderType: req.orderType,
+        side: req.side,
+        quantity: req.quantity,
+        price: req.price,
+        tif: req.tif,
+        referrer: req.referrer ?? "AEGIS-Agent",
+      },
+      {
+        acctId: acct,
+        conid: req.conid,
+        parentId: cOID,
+        orderType: "LMT",
+        side: exitSide,
+        quantity: req.quantity,
+        price: req.takeProfitPrice,
+        tif: "GTC",
+        referrer: req.referrer ?? "AEGIS-Agent-TP",
+      },
+      {
+        acctId: acct,
+        conid: req.conid,
+        parentId: cOID,
+        orderType: "STP",
+        side: exitSide,
+        quantity: req.quantity,
+        auxPrice: req.stopLossPrice,
+        tif: "GTC",
+        referrer: req.referrer ?? "AEGIS-Agent-SL",
+      },
+    ];
+    const data = await this.request<Array<{ order_id?: number; id?: string; message?: string[] }>>(
+      `/iserver/account/${acct}/orders`,
+      "POST",
+      { orders },
     );
-    return (data?.data ?? []).map((item) => ({
-      t: Number(item.t ?? 0),
-      o: Number(item.o ?? 0),
-      h: Number(item.h ?? 0),
-      l: Number(item.l ?? 0),
-      c: Number(item.c ?? 0),
-      v: Number(item.v ?? 0),
-    })).filter((item) =>
-      [item.o, item.h, item.l, item.c].every((value) => Number.isFinite(value) && value > 0),
-    );
+    const first = data?.[0] ?? {};
+    return { orderId: first.order_id, replyId: first.id, message: first.message?.[0] };
   }
 
   /**
