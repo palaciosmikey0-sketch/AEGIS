@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
-import { db, agentConfigTable, agentLogsTable, ordersTable, strategiesTable, strategyWeightsTable, ibkrConfigTable, riskSettingsTable } from "@workspace/db";
+import { db, agentConfigTable, agentLogsTable, ordersTable, strategiesTable, strategyWeightsTable, ibkrConfigTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient } from "./ibkr-client";
 import { logger } from "./logger";
@@ -407,131 +407,18 @@ export async function getAgentState(): Promise<typeof agentConfigTable.$inferSel
   return rows[0];
 }
 
-// Simulated market data store (in-memory cache)
-const marketDataCache: Map<string, { closes: number[]; highs: number[]; lows: number[]; volume: number; lastPrice: number; open: number }> = new Map();
-
-const SYMBOLS = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META", "SPY", "QQQ", "BRK.B"];
-
-// Asset registry: all symbols the platform knows about, with category and realistic base price
-export const ASSET_REGISTRY: Record<string, { category: string; label: string; basePrice: number; volatility: number; decimals: number }> = {
-  // ── US Stocks ──────────────────────────────────────────────────────────
-  AAPL:    { category: "Acciones EEUU", label: "Apple Inc.",               basePrice: 213,    volatility: 0.022, decimals: 2 },
-  MSFT:    { category: "Acciones EEUU", label: "Microsoft Corp.",          basePrice: 415,    volatility: 0.020, decimals: 2 },
-  NVDA:    { category: "Acciones EEUU", label: "NVIDIA Corp.",             basePrice: 125,    volatility: 0.035, decimals: 2 },
-  TSLA:    { category: "Acciones EEUU", label: "Tesla Inc.",               basePrice: 245,    volatility: 0.042, decimals: 2 },
-  AMZN:    { category: "Acciones EEUU", label: "Amazon.com Inc.",          basePrice: 195,    volatility: 0.025, decimals: 2 },
-  GOOGL:   { category: "Acciones EEUU", label: "Alphabet Inc.",            basePrice: 175,    volatility: 0.022, decimals: 2 },
-  META:    { category: "Acciones EEUU", label: "Meta Platforms",           basePrice: 560,    volatility: 0.028, decimals: 2 },
-  "BRK.B": { category: "Acciones EEUU", label: "Berkshire Hathaway B",    basePrice: 445,    volatility: 0.015, decimals: 2 },
-  JPM:     { category: "Acciones EEUU", label: "JPMorgan Chase",           basePrice: 210,    volatility: 0.020, decimals: 2 },
-  BAC:     { category: "Acciones EEUU", label: "Bank of America",          basePrice: 42,     volatility: 0.025, decimals: 2 },
-  JNJ:     { category: "Acciones EEUU", label: "Johnson & Johnson",        basePrice: 155,    volatility: 0.014, decimals: 2 },
-  XOM:     { category: "Acciones EEUU", label: "ExxonMobil Corp.",         basePrice: 112,    volatility: 0.025, decimals: 2 },
-  // ── ETFs & Indices ─────────────────────────────────────────────────────
-  SPY:     { category: "ETFs e Índices", label: "S&P 500 ETF",            basePrice: 545,    volatility: 0.012, decimals: 2 },
-  QQQ:     { category: "ETFs e Índices", label: "Nasdaq 100 ETF",         basePrice: 475,    volatility: 0.015, decimals: 2 },
-  DIA:     { category: "ETFs e Índices", label: "Dow Jones ETF",          basePrice: 390,    volatility: 0.011, decimals: 2 },
-  IWM:     { category: "ETFs e Índices", label: "Russell 2000 ETF",       basePrice: 205,    volatility: 0.018, decimals: 2 },
-  VTI:     { category: "ETFs e Índices", label: "Vanguard Total Market",  basePrice: 245,    volatility: 0.012, decimals: 2 },
-  GLD:     { category: "ETFs e Índices", label: "Gold ETF (SPDR)",        basePrice: 225,    volatility: 0.012, decimals: 2 },
-  // ── Forex ──────────────────────────────────────────────────────────────
-  EURUSD:  { category: "Forex",         label: "Euro / Dólar USD",        basePrice: 1.0850, volatility: 0.004, decimals: 5 },
-  GBPUSD:  { category: "Forex",         label: "Libra / Dólar USD",       basePrice: 1.2700, volatility: 0.005, decimals: 5 },
-  USDJPY:  { category: "Forex",         label: "Dólar USD / Yen Japón",   basePrice: 149.50, volatility: 0.004, decimals: 3 },
-  USDCHF:  { category: "Forex",         label: "Dólar USD / Franco Suizo",basePrice: 0.8980, volatility: 0.004, decimals: 5 },
-  AUDUSD:  { category: "Forex",         label: "Dólar AUS / Dólar USD",   basePrice: 0.6520, volatility: 0.005, decimals: 5 },
-  USDCAD:  { category: "Forex",         label: "Dólar USD / Dólar CAD",   basePrice: 1.3650, volatility: 0.004, decimals: 5 },
-  EURGBP:  { category: "Forex",         label: "Euro / Libra",            basePrice: 0.8540, volatility: 0.003, decimals: 5 },
-  USDBRL:  { category: "Forex",         label: "Dólar USD / Real Brasil", basePrice: 4.9800, volatility: 0.007, decimals: 4 },
-  USDMXN:  { category: "Forex",         label: "Dólar USD / Peso México", basePrice: 17.150, volatility: 0.006, decimals: 4 },
-  USDCOP:  { category: "Forex",         label: "Dólar USD / Peso Colombia",basePrice: 3980.0, volatility: 0.006, decimals: 2 },
-  // ── Commodities / Metales ──────────────────────────────────────────────
-  XAUUSD:  { category: "Materias Primas", label: "Oro (Gold Spot)",       basePrice: 2320,   volatility: 0.010, decimals: 2 },
-  XAGUSD:  { category: "Materias Primas", label: "Plata (Silver Spot)",   basePrice: 27.50,  volatility: 0.018, decimals: 3 },
-  XPTUSD:  { category: "Materias Primas", label: "Platino (Platinum)",    basePrice: 980,    volatility: 0.015, decimals: 2 },
-  CL:      { category: "Materias Primas", label: "Petróleo Crudo (WTI)",  basePrice: 78.50,  volatility: 0.020, decimals: 2 },
-  NG:      { category: "Materias Primas", label: "Gas Natural",           basePrice: 2.85,   volatility: 0.030, decimals: 3 },
-  HG:      { category: "Materias Primas", label: "Cobre (Copper)",        basePrice: 4.20,   volatility: 0.018, decimals: 4 },
-  // ── Crypto ─────────────────────────────────────────────────────────────
-  BTCUSD:  { category: "Criptomonedas",  label: "Bitcoin / USD",          basePrice: 64000,  volatility: 0.045, decimals: 2 },
-  ETHUSD:  { category: "Criptomonedas",  label: "Ethereum / USD",         basePrice: 3400,   volatility: 0.050, decimals: 2 },
-  SOLUSD:  { category: "Criptomonedas",  label: "Solana / USD",           basePrice: 145,    volatility: 0.060, decimals: 2 },
-  XRPUSD:  { category: "Criptomonedas",  label: "Ripple XRP / USD",       basePrice: 0.52,   volatility: 0.055, decimals: 5 },
-};
-
-export function getAssetInfo(symbol: string) {
-  return ASSET_REGISTRY[symbol] ?? { category: "Otro", label: symbol, basePrice: 100, volatility: 0.025, decimals: 2 };
-}
-
-function initMarketData(symbol: string): void {
-  if (marketDataCache.has(symbol)) return;
-
-  const asset = getAssetInfo(symbol);
-  const base = asset.basePrice;
-  const vol = asset.volatility;
-
-  // Generate 200 days of simulated price history
-  const closes: number[] = [];
-  const highs: number[] = [];
-  const lows: number[] = [];
-  let price = base * (0.80 + Math.random() * 0.15);
-  for (let i = 0; i < 200; i++) {
-    const change = (Math.random() - 0.48) * price * vol;
-    price = Math.max(0.0001, price + change);
-    const high = price * (1 + Math.random() * vol * 0.5);
-    const low  = price * (1 - Math.random() * vol * 0.5);
-    closes.push(price);
-    highs.push(high);
-    lows.push(low);
-  }
-
-  marketDataCache.set(symbol, {
-    closes,
-    highs,
-    lows,
-    volume: Math.floor(500_000 + Math.random() * 50_000_000),
-    lastPrice: closes[closes.length - 1],
-    open: closes[closes.length - 2] ?? closes[closes.length - 1],
-  });
-}
-
-export function getMarketDataForSymbol(symbol: string) {
-  initMarketData(symbol);
-  const data = marketDataCache.get(symbol)!;
-
-  // Tick price slightly each call
-  const tick = (Math.random() - 0.49) * data.lastPrice * 0.001;
-  data.lastPrice = Math.max(1, data.lastPrice + tick);
-  data.closes[data.closes.length - 1] = data.lastPrice;
-  if (data.lastPrice > data.highs[data.highs.length - 1]) {
-    data.highs[data.highs.length - 1] = data.lastPrice;
-  }
-  if (data.lastPrice < data.lows[data.lows.length - 1]) {
-    data.lows[data.lows.length - 1] = data.lastPrice;
-  }
-
-  const prevClose = data.closes[data.closes.length - 2] ?? data.open;
-  const change = data.lastPrice - prevClose;
-  const changePct = (change / prevClose) * 100;
-
-  const indicators = calculateIndicators(data.closes, data.highs, data.lows, data.volume);
-  const signal = generateSignal(indicators, data.lastPrice);
-
-  return {
-    symbol,
-    price: parseFloat(data.lastPrice.toFixed(2)),
-    change: parseFloat(change.toFixed(2)),
-    changePct: parseFloat(changePct.toFixed(3)),
-    volume: data.volume,
-    high: parseFloat(Math.max(...data.closes.slice(-1), data.highs[data.highs.length - 1]).toFixed(2)),
-    low: parseFloat(Math.min(...data.closes.slice(-1), data.lows[data.lows.length - 1]).toFixed(2)),
-    open: parseFloat(data.open.toFixed(2)),
-    previousClose: parseFloat(prevClose.toFixed(2)),
-    timestamp: new Date().toISOString(),
-    indicators,
-    signal: signal.type,
-  };
-}
+const SYMBOLS = [
+  "AAPL",
+  "MSFT",
+  "NVDA",
+  "TSLA",
+  "AMZN",
+  "GOOGL",
+  "META",
+  "SPY",
+  "QQQ",
+  "BRK.B",
+];
 
 export async function getMarketDataFromIBKR(symbol: string, client: IBKRClient) {
   const contract = await client.searchContract(symbol);
@@ -576,42 +463,56 @@ export async function getMarketDataFromIBKR(symbol: string, client: IBKRClient) 
 }
 
 /**
- * Selects the only safe data source for the current account configuration.
- * A connected IBKR paper account is still read from IBKR; local simulation is
- * reserved for paper mode with no active gateway.
+ * Obtiene datos EXCLUSIVAMENTE desde IBKR.
+ *
+ * No existe fallback a precios locales, simulados o ficticios.
+ * Si IBKR no está conectado/autenticado, se devuelve un error.
  */
 export async function getConfiguredMarketData(symbol: string) {
-  const rows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
-  const config = rows[0];
-  const defaultGateway = "https://localhost:5000";
-  const gatewayIsActive = !!(
-    config?.connected &&
-    config.gatewayUrl &&
-    (config.mode === "live" || config.gatewayUrl !== defaultGateway)
-  );
+  const rows = await db
+    .select()
+    .from(ibkrConfigTable)
+    .where(eq(ibkrConfigTable.id, "singleton"));
 
-  if (!gatewayIsActive) {
-    if (config?.mode === "live") {
-      throw new Error("LIVE está configurado pero el gateway de IBKR no está conectado");
-    }
-    return getMarketDataForSymbol(symbol);
+  const config = rows[0];
+
+  if (!config?.connected || !config.gatewayUrl) {
+    throw new Error(
+      "IBKR no está conectado. No existen datos de mercado simulados."
+    );
   }
 
-  const client = new IBKRClient(config.gatewayUrl, config.accountId);
+  const client = new IBKRClient(
+    config.gatewayUrl,
+    config.accountId ?? "",
+  );
+
   const auth = await client.checkAuthStatus();
-  if (!auth.authenticated) {
-    await db.update(ibkrConfigTable)
+
+  if (
+    auth.authenticated !== true ||
+    auth.established !== true ||
+    auth.connected !== true ||
+    auth.competing === true
+  ) {
+    await db
+      .update(ibkrConfigTable)
       .set({ connected: false })
       .where(eq(ibkrConfigTable.id, "singleton"));
-    throw new Error("La sesión de IBKR ya no está autenticada");
+
+    throw new Error(
+      `Sesión IBKR no operable. authenticated=${auth.authenticated} established=${auth.established} connected=${auth.connected} competing=${auth.competing}`
+    );
   }
 
   try {
     return await getMarketDataFromIBKR(symbol, client);
   } catch (error) {
-    await db.update(ibkrConfigTable)
+    await db
+      .update(ibkrConfigTable)
       .set({ connected: false })
       .where(eq(ibkrConfigTable.id, "singleton"));
+
     throw error;
   }
 }
@@ -620,7 +521,7 @@ export function getWatchlistSymbols(): string[] {
   return SYMBOLS;
 }
 
-// No local/simulated positions.
+// Positions come exclusively from IBKR.
 // All positions must come directly from the connected IBKR account.
 
 // ─── Autonomous trading loop ───────────────────────────────────────────────
@@ -656,173 +557,434 @@ async function runAgentCycle(): Promise<void> {
       .set({ updatedAt: new Date() })
       .where(eq(agentConfigTable.id, "singleton"));
 
-    // The AI owns strategy selection and risk construction. The old loop required
-    // a pre-enabled strategy and randomly selected one; that is intentionally gone.
-    await addLog("info", "agent", "Agentes IA iniciando análisis autónomo: capital → riesgo → histórico → web → estrategia → orden");
+    await addLog(
+      "info",
+      "agent",
+      "Agentes IA iniciando análisis autónomo: capital → riesgo → histórico → web → estrategia → positions[] → IBKR",
+    );
 
+    /*
+     * La IA devuelve TODAS las posiciones finales en positions[].
+     *
+     * TypeScript NO ejecuta:
+     *   70 -> 60 -> 55
+     *
+     * TypeScript NO decide:
+     *   - cantidad de posiciones;
+     *   - distribución del capital;
+     *   - concentración;
+     *   - selección del mejor candidato;
+     *   - uso del apalancamiento.
+     *
+     * Todo eso pertenece al agente IA.
+     */
     const plan = await prepareAITradingPlan();
-    const selected = plan.candidates.find(c => c.symbol === plan.decision.symbol);
 
-    await addLog("info", "risk",
-      `Gestión de riesgo generada por IA: capital $${plan.risk.capitalUsd.toFixed(2)} | ` +
-      `máx. posiciones ${plan.risk.maxOpenPositions} | posición máx. ${plan.risk.maxPositionSizePct}% | ` +
-      `SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}% | umbral ${(plan.risk.minimumProbability * 100).toFixed(0)}%`,
+    const positions = Array.isArray(plan.decision.positions)
+      ? plan.decision.positions
+      : [];
+
+    await addLog(
+      "info",
+      "risk",
+      `Plan IA: capital $${plan.risk.capitalUsd.toFixed(2)} | poder de compra $${plan.risk.buyingPowerUsd.toFixed(2)} | posiciones IA ${positions.length} | apalancamiento disponible ${plan.risk.maxLeverageRatio.toFixed(2)}x`,
       undefined,
-      { risk: plan.risk },
-    );
-
-    await addLog("signal", "strategy",
-      `Veredicto IA: ${plan.decision.decision} | ${plan.decision.symbol} ${plan.decision.side} | ` +
-      `probabilidad ${(plan.decision.probability * 100).toFixed(1)}% | estrategia ${plan.decision.strategyName}`,
-      plan.decision.symbol,
-      { decision: plan.decision, selectedCandidate: selected ? { historicalWinProbability: selected.historicalWinProbability, samples: selected.conditionalSamples } : null },
-    );
-
-    if (
-        plan.decision.decision !== "TRADE" ||
-        !selected ||
-        (plan.decision.side !== "BUY" && plan.decision.side !== "SELL")
-      ) {
-        await addLog("info", "risk", `No se envió orden: ${plan.decision.reasoning}`);
-        return;
-      }
-
-    // Hard quantitative gate. AI cannot bypass these checks.
-    const blendedProbability = Math.min(1, 0.75 * selected.historicalWinProbability + 0.25 * plan.decision.probability);
-    if (selected.conditionalSamples < 20 || blendedProbability < plan.risk.minimumProbability) {
-      await addLog("info", "risk", `NO TRADE: probabilidad combinada ${(blendedProbability * 100).toFixed(1)}% < ${(plan.risk.minimumProbability * 100).toFixed(0)}% o evidencia insuficiente`, selected.symbol);
-      return;
-    }
-
-    const [ibkrRows, riskRows] = await Promise.all([
-      db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton")),
-      db.select().from(riskSettingsTable).where(eq(riskSettingsTable.id, "singleton")),
-    ]);
-    const ibkrCfg = ibkrRows[0];
-    const risk = riskRows[0];
-    if (!ibkrCfg?.connected || !ibkrCfg.gatewayUrl) {
-      await addLog("error", "ibkr", "NO TRADE: IBKR no está conectado; el agente no usa simulación local cuando el objetivo es operar automáticamente");
-      return;
-    }
-
-    const client = new IBKRClient(ibkrCfg.gatewayUrl, ibkrCfg.accountId);
-    const contract = await client.searchContract(selected.symbol);
-    if (!contract) {
-      await addLog("warning", "ibkr", `NO TRADE: no se encontró contrato para ${selected.symbol}`, selected.symbol);
-      return;
-    }
-
-    const notionalCap = Math.min(
-      plan.risk.capitalPerCycleUsd,
-      plan.risk.buyingPowerUsd,
-      plan.risk.capitalPerCycleUsd * (Number(risk?.maxPositionSizePct ?? plan.risk.maxPositionSizePct) / 100),
-    );
-    const investable = notionalCap - ROUND_TRIP_COMMISSION_USD;
-    if (investable <= 0) {
-      await addLog("info", "risk", `NO TRADE: capital insuficiente después de reservar $${ROUND_TRIP_COMMISSION_USD.toFixed(2)} de comisiones`, selected.symbol);
-      return;
-    }
-    const quantity = Math.floor(((investable * 0.98) / selected.price) * 10_000) / 10_000;
-    if (quantity <= 0) {
-      await addLog("info", "risk", `NO TRADE: no se pudo calcular cantidad fraccionaria válida para ${selected.symbol}`, selected.symbol);
-      return;
-    }
-
-    // Expected value is recalculated from historical evidence rather than trusting
-    // the language model's arithmetic.
-    const expectedMovePct = Math.max(0, selected.averageForward5dPct);
-    const expectedGrossProfit = notionalCap * (expectedMovePct / 100);
-    const expectedNetProfit = blendedProbability * expectedGrossProfit - (1 - blendedProbability) * (notionalCap * plan.risk.stopLossPct / 100) - ROUND_TRIP_COMMISSION_USD;
-    if (expectedNetProfit <= 0) {
-      await addLog("info", "risk", `NO TRADE: expectativa neta calculada = $${expectedNetProfit.toFixed(4)} después de comisiones`, selected.symbol);
-      return;
-    }
-
-    const entry = selected.price;
-    const isBuy = plan.decision.side === "BUY";
-    const brokerSide = isBuy ? "BUY" : "SELL";
-    const dbSide = isBuy ? "buy" : "sell";
-
-    // BUY: SL below entry / TP above entry.
-    // SELL: SL above entry / TP below entry.
-    const stopLossPrice = Number((
-      isBuy
-        ? entry * (1 - plan.decision.stopLossPct / 100)
-        : entry * (1 + plan.decision.stopLossPct / 100)
-    ).toFixed(4));
-
-    const takeProfitPrice = Number((
-      isBuy
-        ? entry * (1 + plan.decision.takeProfitPct / 100)
-        : entry * (1 - plan.decision.takeProfitPct / 100)
-    ).toFixed(4));
-
-    const result = await client.placeBracketOrder({
-      conid: contract.conid,
-      orderType: "MKT",
-      side: brokerSide,
-      quantity,
-      tif: "GTC",
-      referrer: "AEGIS-AI",
-      takeProfitPrice,
-      stopLossPrice,
-    });
-
-    let confirmedOrderId = result.orderId;
-
-    if (result.replyId && !confirmedOrderId) {
-      const confirmation = await client.confirmOrderReply(result.replyId);
-      confirmedOrderId = confirmation.orderId;
-    }
-
-    // Nunca inventar un orderId.
-    if (!confirmedOrderId) {
-      throw new Error(
-        "IBKR no devolvió un orderId después de enviar/confirmar la orden autónoma."
-      );
-    }
-
-    const orderId = String(confirmedOrderId);
-
-    await db.insert(ordersTable).values({
-      id: orderId,
-      symbol: selected.symbol,
-      side: dbSide,
-      quantity,
-      orderType: "market",
-      status: "pending",
-      agentGenerated: true,
-      strategyId: null,
-      stopPrice: stopLossPrice,
-      limitPrice: takeProfitPrice,
-    });
-
-    await addLog("trade", "order",
-      `ORDEN IA ENVIADA: ${brokerSide} ${quantity} ${selected.symbol} | prob ${(blendedProbability * 100).toFixed(1)}% | ` +
-      `TP $${takeProfitPrice} | SL $${stopLossPrice} | EV neta $${expectedNetProfit.toFixed(4)} | ` +
-      `comisiones reservadas $${ROUND_TRIP_COMMISSION_USD.toFixed(2)}`,
-      selected.symbol,
       {
-        ibkrOrderId: confirmedOrderId,
-        strategy: plan.decision.strategyName,
-        probability: blendedProbability,
-        expectedNetProfit,
-        openCommission: OPEN_COMMISSION_USD,
-        closeCommission: CLOSE_COMMISSION_USD,
-        quantity,
-        entry,
-        side: brokerSide,
-        takeProfitPrice,
-        stopLossPrice,
+        risk: plan.risk,
+        positions,
       },
     );
 
-    await db.update(agentConfigTable)
-      .set({ tradesCount: (state.tradesCount ?? 0) + 1, updatedAt: new Date() })
-      .where(eq(agentConfigTable.id, "singleton"));
+    await addLog(
+      "signal",
+      "strategy",
+      `Veredicto IA: ${plan.decision.decision} | posiciones seleccionadas ${positions.length}`,
+      plan.decision.symbol || undefined,
+      {
+        decision: plan.decision,
+        positions,
+      },
+    );
+
+    /*
+     * Si la IA no encontró oportunidades válidas >=55%,
+     * no se abre ninguna operación.
+     */
+    if (
+      plan.decision.decision !== "TRADE" ||
+      positions.length === 0
+    ) {
+      await addLog(
+        "info",
+        "risk",
+        `No se enviaron órdenes: ${plan.decision.reasoning}`,
+      );
+      return;
+    }
+
+    /*
+     * Verificación REAL de IBKR inmediatamente antes de operar.
+     */
+    const ibkrRows = await db
+      .select()
+      .from(ibkrConfigTable)
+      .where(eq(ibkrConfigTable.id, "singleton"));
+
+    const ibkrCfg = ibkrRows[0];
+
+    if (!ibkrCfg?.connected || !ibkrCfg.gatewayUrl) {
+      await addLog(
+        "error",
+        "ibkr",
+        "NO TRADE: IBKR no está conectado; no se utiliza simulación local.",
+      );
+      return;
+    }
+
+    const client = new IBKRClient(
+      ibkrCfg.gatewayUrl,
+      ibkrCfg.accountId,
+    );
+
+    const auth = await client.checkAuthStatus();
+
+    if (
+      auth.authenticated !== true ||
+      auth.established !== true ||
+      auth.connected !== true ||
+      auth.competing === true
+    ) {
+      await addLog(
+        "error",
+        "ibkr",
+        `NO TRADE: sesión IBKR no operable. authenticated=${auth.authenticated} established=${auth.established} connected=${auth.connected} competing=${auth.competing} ${auth.message ?? ""}`,
+        undefined,
+        { auth },
+      );
+      return;
+    }
+
+    /*
+     * El agente IA ya calculó cuánto capital asignar a cada posición.
+     *
+     * El motor solamente:
+     *   - respeta la asignación IA;
+     *   - respeta el poder de compra real disponible;
+     *   - respeta las restricciones operativas de IBKR;
+     *   - calcula la cantidad fraccionaria necesaria.
+     *
+     * No vuelve a seleccionar posiciones.
+     */
+    let remainingCapital = Math.max(
+      0,
+      Number(plan.risk.capitalUsd),
+    );
+
+    let remainingBuyingPower = Math.max(
+      0,
+      Number(plan.risk.buyingPowerUsd),
+    );
+
+    let executedCount = 0;
+
+    /*
+     * Ejecutar EXACTAMENTE las posiciones entregadas por la IA,
+     * en el mismo orden seleccionado por el agente.
+     *
+     * No se busca ningún candidato adicional.
+     * No se baja de 55%.
+     */
+    for (const position of positions) {
+      if (
+        remainingCapital <= ROUND_TRIP_COMMISSION_USD ||
+        remainingBuyingPower <= ROUND_TRIP_COMMISSION_USD
+      ) {
+        await addLog(
+          "info",
+          "risk",
+          "STOP de ejecución: se agotó la capacidad financiera disponible.",
+        );
+        break;
+      }
+
+      const selected = plan.candidates.find(
+        candidate => candidate.symbol === position.symbol,
+      );
+
+      if (!selected) {
+        await addLog(
+          "warning",
+          "risk",
+          `NO TRADE ${position.symbol}: la posición IA no corresponde a un candidato recibido desde IBKR.`,
+          position.symbol,
+        );
+        continue;
+      }
+
+      if (
+        position.side !== "BUY" &&
+        position.side !== "SELL"
+      ) {
+        await addLog(
+          "warning",
+          "risk",
+          `NO TRADE ${position.symbol}: dirección IA inválida.`,
+          position.symbol,
+        );
+        continue;
+      }
+
+      if (
+        position.side === "SELL" &&
+        !plan.risk.allowShort
+      ) {
+        await addLog(
+          "info",
+          "risk",
+          `NO TRADE ${position.symbol}: IBKR/cuenta no permite abrir SHORT según las restricciones operativas actuales.`,
+          position.symbol,
+        );
+        continue;
+      }
+
+      const allocationUsd = Number(
+        position.capitalAllocationUsd,
+      );
+
+      const leverageRatio = Number(
+        position.leverageRatio,
+      );
+
+      if (
+        !Number.isFinite(allocationUsd) ||
+        allocationUsd <= 0 ||
+        !Number.isFinite(leverageRatio) ||
+        leverageRatio < 1
+      ) {
+        await addLog(
+          "warning",
+          "risk",
+          `NO TRADE ${position.symbol}: asignación o apalancamiento IA inválido.`,
+          position.symbol,
+          { position },
+        );
+        continue;
+      }
+
+      /*
+       * La asignación de capital viene de la IA.
+       *
+       * allocationUsd = capital propio destinado.
+       * leverageRatio = multiplicador que la IA justificó.
+       * notional = exposición real solicitada.
+       */
+      const actualCapitalAllocation = Math.min(
+        allocationUsd,
+        remainingCapital,
+      );
+
+      const requestedNotional =
+        actualCapitalAllocation * leverageRatio;
+
+      const actualNotional = Math.min(
+        requestedNotional,
+        remainingBuyingPower,
+      );
+
+      const investable =
+        actualNotional - ROUND_TRIP_COMMISSION_USD;
+
+      if (investable <= 0) {
+        await addLog(
+          "info",
+          "risk",
+          `NO TRADE ${position.symbol}: capital insuficiente después de reservar $${ROUND_TRIP_COMMISSION_USD.toFixed(2)} de comisiones.`,
+          position.symbol,
+        );
+        continue;
+      }
+
+      const quantity =
+        Math.floor(
+          ((investable * 0.98) / selected.price) * 10_000,
+        ) / 10_000;
+
+      if (quantity <= 0) {
+        await addLog(
+          "info",
+          "risk",
+          `NO TRADE ${position.symbol}: no se pudo calcular cantidad fraccionaria válida.`,
+          position.symbol,
+        );
+        continue;
+      }
+
+      const contract = await client.searchContract(
+        selected.symbol,
+      );
+
+      if (!contract) {
+        await addLog(
+          "warning",
+          "ibkr",
+          `NO TRADE: no se encontró contrato para ${selected.symbol}.`,
+          selected.symbol,
+        );
+        continue;
+      }
+
+      const entry = selected.price;
+      const isBuy = position.side === "BUY";
+
+      const stopLossPct =
+        Number.isFinite(Number(position.stopLossPct)) &&
+        Number(position.stopLossPct) > 0
+          ? Number(position.stopLossPct)
+          : plan.risk.stopLossPct;
+
+      const takeProfitPct =
+        Number.isFinite(Number(position.takeProfitPct)) &&
+        Number(position.takeProfitPct) > 0
+          ? Number(position.takeProfitPct)
+          : plan.risk.takeProfitPct;
+
+      const stopLossPrice = Number(
+        (
+          isBuy
+            ? entry * (1 - stopLossPct / 100)
+            : entry * (1 + stopLossPct / 100)
+        ).toFixed(4),
+      );
+
+      const takeProfitPrice = Number(
+        (
+          isBuy
+            ? entry * (1 + takeProfitPct / 100)
+            : entry * (1 - takeProfitPct / 100)
+        ).toFixed(4),
+      );
+
+      const brokerSide = isBuy ? "BUY" : "SELL";
+      const dbSide = isBuy ? "buy" : "sell";
+
+      const result = await client.placeBracketOrder({
+        conid: contract.conid,
+        orderType: "MKT",
+        side: brokerSide,
+        quantity,
+        tif: "GTC",
+        referrer: "AEGIS-AI",
+        takeProfitPrice,
+        stopLossPrice,
+      });
+
+      let confirmedOrderId = result.orderId;
+
+      if (result.replyId && !confirmedOrderId) {
+        const confirmation =
+          await client.confirmOrderReply(result.replyId);
+
+        confirmedOrderId = confirmation.orderId;
+      }
+
+      if (!confirmedOrderId) {
+        throw new Error(
+          `IBKR no devolvió orderId para ${selected.symbol}.`,
+        );
+      }
+
+      const orderId = String(confirmedOrderId);
+
+      await db.insert(ordersTable).values({
+        id: orderId,
+        symbol: selected.symbol,
+        side: dbSide,
+        quantity,
+        orderType: "market",
+        status: "pending",
+        agentGenerated: true,
+        strategyId: null,
+        stopPrice: stopLossPrice,
+        limitPrice: takeProfitPrice,
+      });
+
+      const probability = Number(position.probability);
+      const expectedNetProfit = Number(
+        position.expectedNetProfitUsd,
+      );
+
+      await addLog(
+        "trade",
+        "order",
+        `ORDEN IA ENVIADA: ${brokerSide} ${quantity} ${selected.symbol} | prob ${(probability * 100).toFixed(1)}% | asignación $${actualCapitalAllocation.toFixed(4)} | leverage ${leverageRatio.toFixed(2)}x | TP $${takeProfitPrice} | SL $${stopLossPrice} | EV neta $${expectedNetProfit.toFixed(4)}`,
+        selected.symbol,
+        {
+          ibkrOrderId: confirmedOrderId,
+          strategy: position.strategyName,
+          probability,
+          expectedNetProfit,
+          capitalAllocationUsd: actualCapitalAllocation,
+          capitalAllocationPct: position.capitalAllocationPct,
+          leverageRatio,
+          notionalUsd: actualNotional,
+          openCommission: OPEN_COMMISSION_USD,
+          closeCommission: CLOSE_COMMISSION_USD,
+          quantity,
+          entry,
+          side: brokerSide,
+          takeProfitPrice,
+          stopLossPrice,
+        },
+      );
+
+      /*
+       * Actualizar capacidad restante para las siguientes posiciones
+       * seleccionadas por la IA.
+       */
+      remainingCapital = Math.max(
+        0,
+        remainingCapital - actualCapitalAllocation,
+      );
+
+      remainingBuyingPower = Math.max(
+        0,
+        remainingBuyingPower - actualNotional,
+      );
+
+      executedCount += 1;
+
+      await db.update(agentConfigTable)
+        .set({
+          tradesCount:
+            (state.tradesCount ?? 0) + executedCount,
+          updatedAt: new Date(),
+        })
+        .where(eq(agentConfigTable.id, "singleton"));
+    }
+
+    await addLog(
+      "info",
+      "agent",
+      `CICLO IA FINALIZADO: ${executedCount}/${positions.length} posiciones seleccionadas por la IA fueron enviadas a IBKR.`,
+      undefined,
+      {
+        selectedPositions: positions,
+        executedCount,
+        remainingCapital,
+        remainingBuyingPower,
+      },
+    );
   } catch (err) {
-    logger.error({ err }, "Autonomous AI agent cycle failed");
-    await addLog("error", "agent", `Fallo del ciclo IA: ${err instanceof Error ? err.message : String(err)}`);
+    logger.error(
+      { err },
+      "Autonomous AI agent cycle failed",
+    );
+
+    await addLog(
+      "error",
+      "agent",
+      `Fallo del ciclo IA: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 

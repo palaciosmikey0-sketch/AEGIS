@@ -93,6 +93,31 @@ export const watchlistTable = pgTable("watchlist", {
   addedAt: timestamp("added_at").defaultNow().notNull(),
 });
 
+export const agentMemoryTable = pgTable("agent_memory", {
+  id: text("id").primaryKey(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+
+  // Tipo de memoria: session, decision, outcome, lesson, etc.
+  memoryType: text("memory_type").notNull(),
+
+  // Símbolo asociado cuando corresponda.
+  symbol: text("symbol"),
+
+  // Resumen corto para recuperar contexto rápidamente.
+  summary: text("summary").notNull().default(""),
+
+  // Datos estructurados de la experiencia del agente.
+  data: json("data"),
+
+  // Prioridad/relevancia calculada por el sistema.
+  importance: real("importance").notNull().default(1),
+
+  // Permite que la memoria pueda desactivarse sin eliminarla.
+  active: boolean("active").notNull().default(true),
+});
+
+
 export const insertStrategySchema = createInsertSchema(strategiesTable).omit({ createdAt: true, updatedAt: true });
 export type InsertStrategy = z.infer<typeof insertStrategySchema>;
 export type Strategy = typeof strategiesTable.$inferSelect;

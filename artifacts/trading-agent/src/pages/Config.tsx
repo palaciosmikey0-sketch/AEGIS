@@ -30,8 +30,8 @@ export default function Config() {
 
   const [ibkrForm, setIbkrForm] = useState({ gatewayUrl: "", accountId: "", mode: "paper" as "paper" | "live" });
   const [riskForm, setRiskForm] = useState({
-    capitalAllocationUsd: 4, fractionalSharesEnabled: true,
-    maxPositionSizePct: 10, maxDailyLossPct: 5, maxOpenPositions: 10,
+    capitalAllocationUsd: 0, fractionalSharesEnabled: true,
+    maxPositionSizePct: 100, maxDailyLossPct: 5, maxOpenPositions: 100,
     stopLossDefault: 2, takeProfitDefault: 4, allowShort: false,
     maxLeverageRatio: 1, trailingStopEnabled: false, trailingStopPct: 2,
   });
@@ -339,4 +339,5 @@ export default function Config() {
       </Card>
     </div>
   );
+
 }

@@ -527,10 +527,48 @@ export class IBKRClient {
    * IBKR supports bracket orders by sending the parent with a cOID and the two
    * children with parentId set to that same cOID. This keeps exits server-side.
    */
-  async placeBracketOrder(req: IBKROrderRequest & { takeProfitPrice: number; stopLossPrice: number }): Promise<{ orderId?: number; message?: string; replyId?: string }> {
+  async placeBracketOrder(
+    req: IBKROrderRequest & {
+      takeProfitPrice: number;
+      stopLossPrice: number;
+    },
+  ): Promise<{
+    orderId?: number;
+    message?: string;
+    replyId?: string;
+  }> {
     const acct = this.accountId || (await this.getAccounts())[0];
-    const cOID = `AEGIS-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    if (!acct) {
+      throw new Error("IBKR no devolvió una cuenta operable");
+    }
+
+    if (!Number.isFinite(req.quantity) || req.quantity <= 0) {
+      throw new Error(`Cantidad inválida para bracket IBKR: ${req.quantity}`);
+    }
+
+    if (
+      !Number.isFinite(req.takeProfitPrice) ||
+      !Number.isFinite(req.stopLossPrice)
+    ) {
+      throw new Error(
+        `Precios de protección inválidos: TP=${req.takeProfitPrice}, SL=${req.stopLossPrice}`,
+      );
+    }
+
+    const cOID = `AEGIS-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+
     const exitSide = req.side === "BUY" ? "SELL" : "BUY";
+
+    /*
+     * IBKR Client Portal API bracket:
+     * - parent carries cOID
+     * - children carry parentId equal to parent's cOID
+     * - children do NOT carry their own cOID
+     * - STP trigger price is sent in `price`
+     */
     const orders = [
       {
         acctId: acct,
@@ -539,7 +577,7 @@ export class IBKRClient {
         orderType: req.orderType,
         side: req.side,
         quantity: req.quantity,
-        price: req.price,
+        ...(req.price !== undefined ? { price: req.price } : {}),
         tif: req.tif,
         referrer: req.referrer ?? "AEGIS-Agent",
       },
@@ -561,18 +599,82 @@ export class IBKRClient {
         orderType: "STP",
         side: exitSide,
         quantity: req.quantity,
-        auxPrice: req.stopLossPrice,
+        price: req.stopLossPrice,
         tif: "GTC",
         referrer: req.referrer ?? "AEGIS-Agent-SL",
       },
     ];
-    const data = await this.request<Array<{ order_id?: number; id?: string; message?: string[] }>>(
+
+    logger.info(
+      {
+        accountId: acct,
+        conid: req.conid,
+        cOID,
+        side: req.side,
+        quantity: req.quantity,
+        entryOrderType: req.orderType,
+        takeProfitPrice: req.takeProfitPrice,
+        stopLossPrice: req.stopLossPrice,
+      },
+      "Submitting real IBKR bracket order",
+    );
+
+    const data = await this.request<
+      Array<{
+        order_id?: number;
+        id?: string;
+        message?: string[];
+        order_status?: string;
+      }>
+    >(
       `/iserver/account/${acct}/orders`,
       "POST",
       { orders },
     );
+
     const first = data?.[0] ?? {};
-    return { orderId: first.order_id, replyId: first.id, message: first.message?.[0] };
+
+    const replyId = first.id;
+    const message = first.message?.[0];
+
+    if (replyId) {
+      logger.warn(
+        {
+          accountId: acct,
+          cOID,
+          replyId,
+          message,
+        },
+        "IBKR requested order confirmation for bracket",
+      );
+
+      return {
+        orderId: first.order_id,
+        replyId,
+        message,
+      };
+    }
+
+    if (!first.order_id) {
+      throw new Error(
+        `IBKR no devolvió orderId para bracket cOID=${cOID}. Respuesta: ${JSON.stringify(data)}`,
+      );
+    }
+
+    logger.info(
+      {
+        accountId: acct,
+        cOID,
+        orderId: first.order_id,
+        orderStatus: first.order_status,
+      },
+      "Real IBKR bracket order accepted",
+    );
+
+    return {
+      orderId: first.order_id,
+      message,
+    };
   }
 
   /**
@@ -612,13 +714,50 @@ export class IBKRClient {
   /**
    * Confirm a "what-if" order reply (IBKR sometimes prompts for confirmation before executing).
    */
-  async confirmOrderReply(replyId: string): Promise<{ orderId?: number }> {
-    const data = await this.request<Array<{ order_id?: number }>>(
+  async confirmOrderReply(replyId: string): Promise<{
+    orderId?: number;
+    orderStatus?: string;
+    replyId?: string;
+    message?: string;
+  }> {
+    const data = await this.request<
+      Array<{
+        order_id?: string | number;
+        id?: string;
+        message?: string[];
+        order_status?: string;
+      }>
+    >(
       `/iserver/reply/${replyId}`,
       "POST",
       { confirmed: true },
     );
-    return { orderId: data?.[0]?.order_id };
+
+    const first = data?.[0] ?? {};
+
+    const normalizedOrderId =
+      first.order_id !== undefined &&
+      Number.isFinite(Number(first.order_id))
+        ? Number(first.order_id)
+        : undefined;
+
+    logger.info(
+      {
+        replyId,
+        orderId: normalizedOrderId,
+        orderStatus: first.order_status,
+        nextReplyId: first.id,
+        message: first.message?.[0],
+      },
+      "IBKR order confirmation reply processed",
+    );
+
+    return {
+      orderId: normalizedOrderId,
+      orderStatus: first.order_status,
+      replyId: first.id,
+      message: first.message?.[0],
+    };
   }
 
   /** Cancel an order */

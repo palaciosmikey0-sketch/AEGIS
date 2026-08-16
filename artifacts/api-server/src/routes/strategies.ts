@@ -12,11 +12,8 @@ import {
   UpdateStrategyBody,
   UpdateStrategyResponse,
   DeleteStrategyParams,
-  RunBacktestParams,
-  RunBacktestBody,
-  RunBacktestResponse,
 } from "@workspace/api-zod";
-import { addLog, getMarketDataForSymbol } from "../lib/agent-engine";
+import { addLog } from "../lib/agent-engine";
 
 const router: IRouter = Router();
 
@@ -59,12 +56,12 @@ async function seedDefaultStrategies() {
         { id: uuidv4(), condition: "RSI > 70", action: "SELL all position", description: "Sell on overbought RSI signal" },
         { id: uuidv4(), condition: "STOP_LOSS 2%", action: "SELL emergency", description: "Risk management stop-loss" },
       ],
-      totalTrades: 47,
-      winRate: 0.638,
-      totalPnl: 3824.5,
-      avgPnl: 81.37,
-      sharpeRatio: 1.42,
-      maxDrawdown: -0.085,
+      totalTrades: 0,
+      winRate: 0,
+      totalPnl: 0,
+      avgPnl: 0,
+      sharpeRatio: 0,
+      maxDrawdown: 0,
     },
     {
       id: uuidv4(),
@@ -78,12 +75,12 @@ async function seedDefaultStrategies() {
         { id: uuidv4(), condition: "MACD < Signal line (crossover down)", action: "SELL all position", description: "Bearish MACD crossover exit" },
         { id: uuidv4(), condition: "ATR > 2%", action: "REDUCE position 50%", description: "Reduce size in high volatility" },
       ],
-      totalTrades: 31,
-      winRate: 0.581,
-      totalPnl: 2140.0,
-      avgPnl: 69.03,
-      sharpeRatio: 1.18,
-      maxDrawdown: -0.112,
+      totalTrades: 0,
+      winRate: 0,
+      totalPnl: 0,
+      avgPnl: 0,
+      sharpeRatio: 0,
+      maxDrawdown: 0,
     },
     {
       id: uuidv4(),
@@ -97,12 +94,12 @@ async function seedDefaultStrategies() {
         { id: uuidv4(), condition: "Price > Middle Bollinger", action: "SELL 50% position", description: "Partial profit at mean" },
         { id: uuidv4(), condition: "Price > Upper Bollinger", action: "SELL remaining", description: "Full exit at upper band" },
       ],
-      totalTrades: 28,
-      winRate: 0.714,
-      totalPnl: 4512.75,
-      avgPnl: 161.17,
-      sharpeRatio: 1.87,
-      maxDrawdown: -0.064,
+      totalTrades: 0,
+      winRate: 0,
+      totalPnl: 0,
+      avgPnl: 0,
+      sharpeRatio: 0,
+      maxDrawdown: 0,
     },
   ];
 
@@ -202,107 +199,6 @@ router.delete("/strategies/:id", async (req, res): Promise<void> => {
 
   await db.delete(strategiesTable).where(eq(strategiesTable.id, params.data.id));
   res.sendStatus(204);
-});
-
-router.post("/strategies/:id/backtest", async (req, res): Promise<void> => {
-  const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const params = RunBacktestParams.safeParse({ id: rawId });
-  if (!params.success) {
-    res.status(400).json({ error: params.error.message });
-    return;
-  }
-
-  const body = RunBacktestBody.safeParse(req.body);
-  if (!body.success) {
-    res.status(400).json({ error: body.error.message });
-    return;
-  }
-
-  const [strategy] = await db.select().from(strategiesTable).where(eq(strategiesTable.id, params.data.id));
-  if (!strategy) {
-    res.status(404).json({ error: "Strategy not found" });
-    return;
-  }
-
-  const initialCapital = body.data.initialCapital ?? 100000;
-  const startDate = new Date(body.data.startDate);
-  const endDate = new Date(body.data.endDate);
-  const daysDiff = Math.max(1, Math.floor((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)));
-
-  // Simulate backtest with realistic-ish numbers based on strategy performance
-  const trades: Array<{
-    symbol: string; side: string; entryDate: string; exitDate: string;
-    entryPrice: number; exitPrice: number; quantity: number; pnl: number; pnlPct: number;
-  }> = [];
-
-  const numTrades = Math.min(Math.floor(daysDiff / 5), 50);
-  let capital = initialCapital;
-  const symbols = (strategy.symbols as string[]).length > 0 ? strategy.symbols as string[] : ["SPY"];
-
-  for (let i = 0; i < numTrades; i++) {
-    const symbol = symbols[i % symbols.length];
-    const market = getMarketDataForSymbol(symbol);
-    const entryPrice = market.price * (0.95 + Math.random() * 0.1);
-    const isWin = Math.random() < (strategy.winRate || 0.6);
-    const pnlPct = isWin
-      ? 0.01 + Math.random() * 0.08
-      : -(0.01 + Math.random() * 0.04);
-    const exitPrice = entryPrice * (1 + pnlPct);
-    const quantity = Math.floor((capital * 0.05) / entryPrice);
-    const pnl = quantity * (exitPrice - entryPrice);
-    capital += pnl;
-
-    const entryDayOffset = Math.floor((i / numTrades) * daysDiff);
-    const entryTradeDate = new Date(startDate.getTime() + entryDayOffset * 86400000);
-    const exitTradeDate = new Date(entryTradeDate.getTime() + (2 + Math.floor(Math.random() * 5)) * 86400000);
-
-    trades.push({
-      symbol,
-      side: "buy",
-      entryDate: entryTradeDate.toISOString(),
-      exitDate: exitTradeDate.toISOString(),
-      entryPrice: parseFloat(entryPrice.toFixed(2)),
-      exitPrice: parseFloat(exitPrice.toFixed(2)),
-      quantity,
-      pnl: parseFloat(pnl.toFixed(2)),
-      pnlPct: parseFloat((pnlPct * 100).toFixed(3)),
-    });
-  }
-
-  const winTrades = trades.filter(t => t.pnl > 0).length;
-  const totalReturn = capital - initialCapital;
-  const totalReturnPct = (totalReturn / initialCapital) * 100;
-  const returns = trades.map(t => t.pnlPct / 100);
-  const avgReturn = returns.reduce((a, b) => a + b, 0) / Math.max(returns.length, 1);
-  const stdReturn = Math.sqrt(returns.reduce((acc, r) => acc + Math.pow(r - avgReturn, 2), 0) / Math.max(returns.length, 1));
-  const sharpeRatio = stdReturn > 0 ? (avgReturn / stdReturn) * Math.sqrt(252) : 0;
-
-  // Calculate max drawdown
-  let peak = initialCapital;
-  let runningCapital = initialCapital;
-  let maxDrawdown = 0;
-  for (const trade of trades) {
-    runningCapital += trade.pnl;
-    if (runningCapital > peak) peak = runningCapital;
-    const dd = (peak - runningCapital) / peak;
-    if (dd > maxDrawdown) maxDrawdown = dd;
-  }
-
-  res.json(RunBacktestResponse.parse({
-    strategyId: params.data.id,
-    startDate: body.data.startDate,
-    endDate: body.data.endDate,
-    initialCapital,
-    finalCapital: parseFloat(capital.toFixed(2)),
-    totalReturn: parseFloat(totalReturn.toFixed(2)),
-    totalReturnPct: parseFloat(totalReturnPct.toFixed(3)),
-    totalTrades: trades.length,
-    winRate: trades.length > 0 ? parseFloat((winTrades / trades.length).toFixed(3)) : 0,
-    sharpeRatio: parseFloat(sharpeRatio.toFixed(3)),
-    maxDrawdown: parseFloat(maxDrawdown.toFixed(4)),
-    calmarRatio: maxDrawdown > 0 ? parseFloat((totalReturnPct / 100 / maxDrawdown).toFixed(3)) : null,
-    trades,
-  }));
 });
 
 export default router;

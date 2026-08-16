@@ -1,5 +1,4 @@
 import { Router, type IRouter } from "express";
-import { v4 as uuidv4 } from "uuid";
 import { db, ordersTable, ibkrConfigTable } from "@workspace/db";
 import { desc, eq } from "drizzle-orm";
 import {
@@ -12,15 +11,13 @@ import {
   CancelOrderParams,
   CancelOrderResponse,
 } from "@workspace/api-zod";
-import { getMarketDataForSymbol, addLog } from "../lib/agent-engine";
+import { addLog } from "../lib/agent-engine";
 import { IBKRClient } from "../lib/ibkr-client";
 
 const router: IRouter = Router();
 
-/** Returns the current IBKR config (mode + client).
- *  A client is created whenever the gateway is connected — both paper and live
- *  IBKR accounts are real accounts with real (paper) balances.
- *  The "pure simulation" fallback only fires when there is no gateway connection at all.
+/** Returns the current IBKR configuration and connected client.
+ *  Paper and live accounts both use the real IBKR Gateway.
  */
 async function getIBKRConfig(): Promise<{ mode: "live" | "paper"; client: IBKRClient | null; accountId: string; gatewayConnected: boolean }> {
   const rows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
@@ -154,9 +151,7 @@ router.get("/account/positions", async (req, res): Promise<void> => {
     return;
   }
 
-  // Pure local paper simulation, only when no IBKR gateway is configured.
-  // NEVER fabricate positions.
-  // Paper and live accounts must both come directly from IBKR.
+  // Never fabricate positions. Paper and live accounts must come directly from IBKR.
   res.status(503).json({
     error: "IBKR no está conectado/autenticado. No se muestran posiciones simuladas."
   });
@@ -167,26 +162,85 @@ router.get("/account/positions", async (req, res): Promise<void> => {
 router.get("/account/orders", async (req, res): Promise<void> => {
   const params = GetOrdersQueryParams.safeParse(req.query);
   const statusFilter = params.success ? params.data.status : "all";
-  const orders = await db.select().from(ordersTable).orderBy(desc(ordersTable.timestamp)).limit(100);
-  const filtered = statusFilter === "all" ? orders : orders.filter(o => o.status === statusFilter);
 
-  res.json(GetOrdersResponse.parse(filtered.map(o => ({
-    id: o.id,
-    symbol: o.symbol,
-    side: o.side,
-    quantity: o.quantity,
-    orderType: o.orderType,
-    status: o.status,
-    timestamp: o.timestamp.toISOString(),
-    filledAt: o.filledAt?.toISOString() ?? null,
-    limitPrice: o.limitPrice,
-    stopPrice: o.stopPrice,
-    filledPrice: o.filledPrice,
-    filledQuantity: o.filledQuantity,
-    agentGenerated: o.agentGenerated,
-    strategyId: o.strategyId,
-  }))));
+  const { mode, client } = await getIBKRConfig();
+
+  // IBKR is the source of truth for real order status.
+  if (client) {
+    try {
+      const ibkrOrders = await client.getOrders();
+
+      const mapped = ibkrOrders.map(o => {
+        const rawStatus = String(o.status ?? "").toLowerCase();
+
+        let status: "pending" | "filled" | "partially_filled" | "cancelled" | "rejected" = "pending";
+
+        if (rawStatus.includes("filled") && !rawStatus.includes("partial")) {
+          status = "filled";
+        } else if (rawStatus.includes("partial")) {
+          status = "partially_filled";
+        } else if (rawStatus.includes("cancel")) {
+          status = "cancelled";
+        } else if (rawStatus.includes("reject")) {
+          status = "rejected";
+        }
+
+        return {
+          id: String(o.orderId),
+          symbol: o.ticker,
+          side: o.side === "SELL" ? "sell" : "buy",
+          quantity: Number(o.filledQuantity + o.remainingQuantity),
+          orderType: String(o.orderType).toLowerCase() as "market" | "limit" | "stop",
+          status,
+          timestamp: o.lastExecutionTime
+            ? new Date(o.lastExecutionTime).toISOString()
+            : new Date().toISOString(),
+          filledAt: o.lastExecutionTime
+            ? new Date(o.lastExecutionTime).toISOString()
+            : null,
+          limitPrice: o.orderType === "LMT" ? (o.price ?? null) : null,
+          stopPrice: o.orderType === "STP" ? (o.price ?? null) : null,
+          filledPrice: o.avgPrice ?? null,
+          filledQuantity: o.filledQuantity ?? null,
+          agentGenerated: false,
+          strategyId: null,
+        };
+      });
+
+      const filtered = statusFilter === "all"
+        ? mapped
+        : mapped.filter(o => o.status === statusFilter);
+
+      res.json(GetOrdersResponse.parse(filtered));
+      return;
+    } catch (err) {
+      req.log.error({ err }, "IBKR orders fetch failed");
+
+      await db.update(ibkrConfigTable)
+        .set({ connected: false })
+        .where(eq(ibkrConfigTable.id, "singleton"));
+
+      res.status(503).json({
+        error: `No se pudieron leer las órdenes reales de IBKR. Se desconectó la sesión para evitar mostrar datos locales: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+      return;
+    }
+  }
+
+  if (mode === "live") {
+    res.status(503).json({
+      error: "El modo LIVE está configurado pero IBKR no está conectado. No se muestran órdenes simuladas."
+    });
+    return;
+  }
+
+  res.status(503).json({
+    error: "IBKR no está conectado/autenticado. No se muestran órdenes simuladas."
+  });
 });
+
 
 // ── Place order ──────────────────────────────────────────────────────────────
 
@@ -199,11 +253,27 @@ router.post("/orders", async (req, res): Promise<void> => {
 
   const { symbol, side, quantity, orderType, limitPrice, stopPrice } = parsed.data;
   const { mode, client } = await getIBKRConfig();
-  const market = getMarketDataForSymbol(symbol);
+  let market;
+  try {
+    const { getConfiguredMarketData } = await import("../lib/agent-engine");
+    market = await getConfiguredMarketData(symbol);
+  } catch (err) {
+    res.status(503).json({
+      error: `No se pudieron obtener datos de mercado desde IBKR: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    });
+    return;
+  }
 
   let filledPrice: number | null = null;
   let filledAt: Date | null = null;
   let status: "pending" | "filled" | "partially_filled" | "cancelled" | "rejected" = "pending";
+
+  // IMPORTANT:
+  // This MUST be the real orderId assigned by IBKR.
+  // Never generate a local/fake order ID.
+  let ibkrOrderId: number | null = null;
 
   if (client) {
     // Send order to IBKR (paper or live account — both are real IBKR accounts)
@@ -226,15 +296,41 @@ router.post("/orders", async (req, res): Promise<void> => {
         tif: "DAY",
       });
 
-      // Handle confirmation reply if IBKR requires it
-      if (result.replyId && !result.orderId) {
-        await client.confirmOrderReply(result.replyId);
+      // IBKR can require a confirmation before assigning the final orderId.
+      if (result.replyId) {
+        const confirmed = await client.confirmOrderReply(result.replyId);
+
+        if (confirmed.orderId !== undefined && confirmed.orderId !== null) {
+          ibkrOrderId = Number(confirmed.orderId);
+        }
+      } else if (result.orderId !== undefined && result.orderId !== null) {
+        ibkrOrderId = Number(result.orderId);
       }
 
-      status = "pending"; // IBKR will fill asynchronously
-      await addLog("trade", "order",
-        `[${mode.toUpperCase()}] ${side.toUpperCase()} ${quantity} ${symbol} @ ${orderType} — enviado a IBKR (conid: ${contract.conid})`,
-        symbol, { ibkrOrderId: result.orderId, side, quantity, orderType }
+      // NEVER create a local ID when IBKR did not return one.
+      if (!Number.isFinite(ibkrOrderId)) {
+        throw new Error(
+          `IBKR aceptó/procesó la solicitud pero no devolvió un orderId real. ` +
+          `Respuesta inicial: ${JSON.stringify(result)}`
+        );
+      }
+
+      status = "pending";
+
+      await addLog(
+        "trade",
+        "order",
+        `[${mode.toUpperCase()}] ${side.toUpperCase()} ${quantity} ${symbol} @ ${orderType} — ` +
+          `orden REAL enviada a IBKR. orderId=${ibkrOrderId} conid=${contract.conid}`,
+        symbol,
+        {
+          ibkrOrderId,
+          conid: contract.conid,
+          side,
+          quantity,
+          orderType,
+          source: "IBKR",
+        }
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -257,12 +353,22 @@ router.post("/orders", async (req, res): Promise<void> => {
       symbol
     );
     res.status(503).json({
-      error: "Orden rechazada: IBKR no está conectado. No se ejecutan órdenes simuladas."
+      error: "Orden rechazada: IBKR no está conectado."
     });
     return;
   }
 
-  const orderId = uuidv4();
+  // The database ID is the REAL IBKR orderId.
+  // This local table mirrors IBKR; it does not invent orders.
+  if (ibkrOrderId === null) {
+    res.status(502).json({
+      error: "IBKR no devolvió un orderId real. La orden no se registra localmente."
+    });
+    return;
+  }
+
+  const orderId = String(ibkrOrderId);
+
   const [order] = await db.insert(ordersTable).values({
     id: orderId,
     symbol,
@@ -278,12 +384,6 @@ router.post("/orders", async (req, res): Promise<void> => {
     agentGenerated: false,
   }).returning();
 
-  if (mode === "paper") {
-    await addLog("trade", "order",
-      `Manual ${side.toUpperCase()} ${quantity} ${symbol} @ ${orderType === "market" ? `$${market.price.toFixed(2)}` : "limit"} [PAPER]`,
-      symbol, { orderId, side, quantity, orderType }
-    );
-  }
 
   res.status(201).json(PlaceOrderResponse.parse({
     id: order.id,
@@ -306,41 +406,126 @@ router.post("/orders", async (req, res): Promise<void> => {
 // ── Cancel order ─────────────────────────────────────────────────────────────
 
 router.post("/orders/:orderId/cancel", async (req, res): Promise<void> => {
-  const raw = Array.isArray(req.params.orderId) ? req.params.orderId[0] : req.params.orderId;
+  const raw = Array.isArray(req.params.orderId)
+    ? req.params.orderId[0]
+    : req.params.orderId;
+
   const params = CancelOrderParams.safeParse({ orderId: raw });
+
   if (!params.success) {
     res.status(400).json({ error: params.error.message });
     return;
   }
 
+  const orderId = params.data.orderId;
+
+  // The orderId MUST be the real IBKR orderId stored previously.
   const orders = await db.select().from(ordersTable);
-  const order = orders.find(o => o.id === params.data.orderId);
+  const order = orders.find(o => o.id === orderId);
+
   if (!order) {
-    res.status(404).json({ error: "Order not found" });
+    res.status(404).json({
+      error: "Order not found. No local order exists with this IBKR orderId."
+    });
     return;
   }
 
-  const [updated] = await db.update(ordersTable)
-    .set({ status: "cancelled" })
-    .where(eq(ordersTable.id, params.data.orderId))
-    .returning();
+  const { mode, client } = await getIBKRConfig();
 
-  res.json(CancelOrderResponse.parse({
-    id: updated.id,
-    symbol: updated.symbol,
-    side: updated.side,
-    quantity: updated.quantity,
-    orderType: updated.orderType,
-    status: "cancelled",
-    timestamp: updated.timestamp.toISOString(),
-    filledAt: updated.filledAt?.toISOString() ?? null,
-    limitPrice: updated.limitPrice,
-    stopPrice: updated.stopPrice,
-    filledPrice: updated.filledPrice,
-    filledQuantity: updated.filledQuantity,
-    agentGenerated: updated.agentGenerated,
-    strategyId: updated.strategyId,
-  }));
+  // Never mark the local order as cancelled unless IBKR
+  // actually receives the cancellation request.
+  if (!client) {
+    await addLog(
+      "error",
+      "order",
+      `Cancelación rechazada: IBKR no está conectado para orderId=${orderId}`,
+      order.symbol
+    );
+
+    res.status(503).json({
+      error: "No se puede cancelar la orden: IBKR no está conectado."
+    });
+    return;
+  }
+
+  const numericOrderId = Number(orderId);
+
+  if (!Number.isSafeInteger(numericOrderId) || numericOrderId <= 0) {
+    res.status(400).json({
+      error: `El orderId almacenado no es un orderId válido de IBKR: ${orderId}`
+    });
+    return;
+  }
+
+  try {
+    // Cancel the REAL order in IBKR first.
+    const cancelled = await client.cancelOrder(numericOrderId);
+
+    if (!cancelled) {
+      throw new Error(
+        `IBKR no confirmó la cancelación del orderId=${numericOrderId}`
+      );
+    }
+
+    // Only after IBKR accepts the cancellation do we mirror it locally.
+    const [updated] = await db.update(ordersTable)
+      .set({ status: "cancelled" })
+      .where(eq(ordersTable.id, orderId))
+      .returning();
+
+    if (!updated) {
+      throw new Error(
+        `La orden fue cancelada en IBKR, pero no se pudo actualizar el espejo local. orderId=${orderId}`
+      );
+    }
+
+    await addLog(
+      "trade",
+      "order",
+      `[${mode.toUpperCase()}] Orden REAL cancelada en IBKR. orderId=${numericOrderId}`,
+      updated.symbol,
+      {
+        ibkrOrderId: numericOrderId,
+        source: "IBKR",
+        action: "cancel",
+      }
+    );
+
+    res.json(CancelOrderResponse.parse({
+      id: updated.id,
+      symbol: updated.symbol,
+      side: updated.side,
+      quantity: updated.quantity,
+      orderType: updated.orderType,
+      status: "cancelled",
+      timestamp: updated.timestamp.toISOString(),
+      filledAt: updated.filledAt?.toISOString() ?? null,
+      limitPrice: updated.limitPrice,
+      stopPrice: updated.stopPrice,
+      filledPrice: updated.filledPrice,
+      filledQuantity: updated.filledQuantity,
+      agentGenerated: updated.agentGenerated,
+      strategyId: updated.strategyId,
+    }));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+
+    req.log.error(
+      { err, orderId: numericOrderId },
+      "IBKR order cancellation failed"
+    );
+
+    await addLog(
+      "error",
+      "order",
+      `Error cancelando orden REAL en IBKR [${mode}] orderId=${numericOrderId}: ${msg}`,
+      order.symbol
+    );
+
+    res.status(502).json({
+      error: `IBKR cancellation failed: ${msg}`
+    });
+  }
 });
 
 export default router;
