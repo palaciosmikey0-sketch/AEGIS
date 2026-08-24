@@ -1,0 +1,621 @@
+/**
+ * Cliente de API para IBKR Client Portal Gateway
+ *
+ * La pasarela (Client Portal Gateway) debe ejecutarse localmente (por defecto: https://localhost:5000).
+ * Utiliza un certificado autofirmado, por lo que la verificación TLS está desactivada para llamadas a localhost.
+ * Todas las llamadas se realizan a través de la URL del gateway guardada en ibkrConfig.
+ */
+
+import https from "https";
+import { logger } from "./logger";
+
+// Agente HTTPS personalizado que omite la validación de certificados SSL para el gateway local
+const localAgent = new https.Agent({ rejectUnauthorized: false });
+
+// Estratificación de la cuenta devuelta por IBKR
+export interface IBKRAccount {
+  id: string;
+  type: string;
+  currency: string;
+  tradingPermissions: string[];
+}
+
+// Estructura de las posiciones abiertas en cartera
+export interface IBKRPosition {
+  conid: number;          // ID de contrato único en IBKR
+  contractDesc: string;   // Descripción del contrato (ej. AAPL)
+  position: number;       // Cantidad de acciones (puede ser decimal si se usan fracciones)
+  mktPrice: number;       // Precio actual de mercado
+  mktValue: number;       // Valor total en dólares
+  avgCost: number;        // Precio promedio de compra
+  unrealizedPnl: number;  // Ganancia/Pérdida no realizada
+  realizedPnl: number;    // Ganancia/Pérdida realizada
+  currency: string;
+  assetClass: string;
+  ticker: string;
+}
+
+// Datos de órdenes emitidas e historial
+export interface IBKROrder {
+  orderId: number;
+  conid: number;
+  ticker: string;
+  side: "BUY" | "SELL";
+  orderType: string;
+  status: string;
+  filledQuantity: number;
+  remainingQuantity: number;
+  price?: number;
+  avgPrice?: number;
+  lastExecutionTime?: string;
+}
+
+// Precios e información en tiempo real
+export interface IBKRMarketData {
+  conid: number;
+  symbol: string;
+  lastPrice: number;
+  bidPrice: number;
+  askPrice: number;
+  volume: number;
+  change: number;
+  changePct: number;
+}
+
+// Velones históricos requeridos por el motor de indicadores (RSI, MACD, etc.)
+export interface IBKRHistoricalBar {
+  t: number; // Timestamp
+  o: number; // Open
+  h: number; // High
+  l: number; // Low
+  c: number; // Close
+  v: number; // Volume
+}
+
+/**
+ * Parámetros para la creación de órdenes.
+ * NOTA DE MEJORA: Para permitir operar con $4 USD o montos bajos,
+ * se deben incluir opcionalmente `cashQty` y `fxQTY`.
+ */
+export interface IBKROrderRequest {
+  conid: number;
+  orderType: "MKT" | "LMT" | "STP" | "STP LMT";
+  side: "BUY" | "SELL";
+  quantity?: number;      // Número entero de acciones (incompatible con compras pequeñas)
+  cashQty?: number;       // [NUEVO REQUERIDO]: Mapea monto en dinero (ej. $3.30 USD descontando comisiones)
+  fxQTY?: number;         // [NUEVO REQUERIDO]: Permite especificar fracciones exactas (ej. 0.015 acciones)
+  price?: number;         // Para órdenes límite (LMT)
+  auxPrice?: number;      // Para órdenes Stop (STP)
+  tif: "DAY" | "GTC";     // Duración de la orden (Día o Hasta cancelación)
+  referrer?: string;
+}
+
+export class IBKRClient {
+  private baseUrl: string;
+  private accountId: string;
+
+  // Sesión de la pasarela de IBKR. Requiere la cookie: Cookie: api=<session>
+  private session: string | null = null;
+  private sessionPromise: Promise<string | null> | null = null;
+
+  constructor(gatewayUrl: string, accountId: string) {
+    // Normaliza la URL removiendo barras diagonales finales
+    this.baseUrl = gatewayUrl.replace(/\/$/, "") + "/v1/api";
+    this.accountId = accountId;
+  }
+
+  /**
+   * Obtiene o renueva la sesión de autenticación con la pasarela.
+   * La llamada a `POST /tickle` devuelve el identificador de sesión.
+   */
+  private async refreshSession(): Promise<string | null> {
+    if (this.sessionPromise) {
+      return this.sessionPromise;
+    }
+
+    this.sessionPromise = (async () => {
+      try {
+        const url = `${this.baseUrl}/tickle`;
+        const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
+
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "User-Agent": "AEGIS-TradingAgent/1.0",
+        };
+
+        if (this.session) {
+          headers.Cookie = `api=${this.session}`;
+        }
+
+        const res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: "{}",
+          signal: AbortSignal.timeout(12_000),
+          // @ts-expect-error Compatibilidad con el agente HTTP de Node
+          agent: isLocal ? localAgent : undefined,
+        });
+
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          logger.warn(
+            { status: res.status, text },
+            "Error en /tickle de IBKR al actualizar la sesión",
+          );
+          this.session = null;
+          return null;
+        }
+
+        const data = await res.json() as {
+          session?: string;
+          iserver?: {
+            authStatus?: {
+              authenticated?: boolean;
+              established?: boolean;
+              connected?: boolean;
+              competing?: boolean;
+              message?: string;
+            };
+          };
+        };
+
+        if (!data.session) {
+          logger.warn({ data }, "IBKR /tickle no devolvió ninguna sesión activa");
+          this.session = null;
+          return null;
+        }
+
+        this.session = data.session;
+        logger.info(
+          {
+            authenticated: data.iserver?.authStatus?.authenticated,
+            established: data.iserver?.authStatus?.established,
+            connected: data.iserver?.authStatus?.connected,
+            competing: data.iserver?.authStatus?.competing,
+          },
+          "Sesión de IBKR actualizada correctamente",
+        );
+
+        return this.session;
+      } catch (err) {
+        logger.warn({ err }, "Fallo en la actualización de sesión de IBKR");
+        this.session = null;
+        return null;
+      } finally {
+        this.sessionPromise = null;
+      }
+    })();
+
+    return this.sessionPromise;
+  }
+
+  /** Garantiza que exista un token de sesión antes de realizar peticiones */
+  private async ensureSession(): Promise<string | null> {
+    if (this.session) {
+      return this.session;
+    }
+    return this.refreshSession();
+  }
+
+  /**
+   * Petición HTTP centralizada y autenticada hacia la API de IBKR.
+   * Si IBKR devuelve 401 (no autorizado), invalida la sesión, solicita una nueva vía /tickle
+   * y reintenta la operación automáticamente.
+   */
+  private async request<T>(
+    path: string,
+    method: "GET" | "POST" | "DELETE" = "GET",
+    body?: unknown,
+    retry = true,
+  ): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
+    const isTickle = path === "/tickle";
+
+    let session: string | null = null;
+
+    if (!isTickle) {
+      session = await this.ensureSession();
+
+      if (!session) {
+        throw new Error(
+          `IBKR API ${method} ${path} → no hay sesión de corretaje disponible (requiere login en el navegador)`,
+        );
+      }
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": "AEGIS-TradingAgent/1.0",
+    };
+
+    if (session) {
+      headers.Cookie = `api=${session}`;
+    }
+
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(12_000),
+      // @ts-expect-error Compatibilidad con el agente HTTP de Node
+      agent: isLocal ? localAgent : undefined,
+    });
+
+    // Manejo de expiración de sesión
+    if (res.status === 401 && retry && !isTickle) {
+      logger.warn(
+        { path, method },
+        "IBKR devolvió 401; reiniciando sesión e intentando de nuevo",
+      );
+      this.session = null;
+      const newSession = await this.refreshSession();
+
+      if (!newSession) {
+        throw new Error(
+          `IBKR API ${method} ${path} → 401 Unauthorized y la renovación de sesión falló`,
+        );
+      }
+
+      return this.request<T>(path, method, body, false);
+    }
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`IBKR API ${method} ${path} → ${res.status}: ${text}`);
+    }
+
+    return res.json() as Promise<T>;
+  }
+
+  /** Verifica el estado actual de autenticación de la cuenta */
+  async checkAuthStatus(): Promise<{
+    authenticated: boolean;
+    competing: boolean;
+    message?: string;
+    connected?: boolean;
+    established?: boolean;
+  }> {
+    try {
+      return await this.request<{
+        authenticated: boolean;
+        competing: boolean;
+        message?: string;
+        connected?: boolean;
+        established?: boolean;
+      }>("/iserver/auth/status", "POST");
+    } catch (err) {
+      logger.warn({ err }, "Fallo al verificar estado de autenticación en IBKR");
+      return {
+        authenticated: false,
+        competing: false,
+        connected: false,
+        established: false,
+        message: String(err),
+      };
+    }
+  }
+
+  /** Fuerza el re-inicio de sesión utilizando la API SSODH */
+  async reauthenticate(): Promise<boolean> {
+    try {
+      const session = await this.ensureSession();
+      if (!session) return false;
+
+      const data = await this.request<{
+        authenticated?: boolean;
+        competing?: boolean;
+        connected?: boolean;
+        established?: boolean;
+        message?: string;
+      }>("/iserver/auth/ssodh/init", "POST", { publish: true, compete: true });
+
+      if (data.authenticated === true) {
+        logger.info({ data }, "Sesión de IBKR autenticada correctamente");
+        return true;
+      }
+
+      logger.warn({ data }, "La sesión de IBKR no está autenticada");
+      return false;
+    } catch (err) {
+      logger.warn({ err }, "Error en el proceso de reautenticación");
+      return false;
+    }
+  }
+
+  /** Obtiene las cuentas vinculadas al usuario */
+  async getAccounts(): Promise<string[]> {
+    const data = await this.request<
+      string[] | { accounts?: string[]; acctIds?: string[] }
+    >("/iserver/accounts");
+
+    if (Array.isArray(data)) return data;
+    if (data && Array.isArray(data.accounts)) return data.accounts;
+    if (data && Array.isArray(data.acctIds)) return data.acctIds;
+
+    logger.warn({ data }, "Formato inesperado devuelto por /iserver/accounts");
+    return [];
+  }
+
+  /** Obtiene el resumen del portafolio (balance libre, margen, etc.) */
+  async getAccountSummary(): Promise<Record<string, { amount: number; currency: string }>> {
+    const acct = this.accountId || (await this.getAccounts())[0];
+    return await this.request<Record<string, { amount: number; currency: string }>>(
+      `/portfolio/${acct}/summary`,
+    );
+  }
+
+  /** Obtiene las posiciones abiertas actualmente en IBKR */
+  async getPositions(): Promise<IBKRPosition[]> {
+    const acct = this.accountId || (await this.getAccounts())[0];
+    const data = await this.request<IBKRPosition[]>(`/portfolio/${acct}/positions/0`);
+    return data ?? [];
+  }
+
+  /** Obtiene la lista de órdenes activas o recientes */
+  async getOrders(): Promise<IBKROrder[]> {
+    const data = await this.request<{ orders: IBKROrder[] }>("/iserver/account/orders");
+    return data?.orders ?? [];
+  }
+
+  /** Busca el ID de contrato (`conid`) a partir del Ticker (ej. "AAPL", "NVDA") */
+  async searchContract(symbol: string): Promise<{ conid: number; description: string } | null> {
+    try {
+      const data = await this.request<Array<{ conid: number; description: string; companyName: string }>>(
+        `/iserver/secdef/search?symbol=${encodeURIComponent(symbol)}`,
+      );
+      if (!data || data.length === 0) return null;
+      return { conid: data[0].conid, description: data[0].companyName ?? data[0].description };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Extrae instantáneas de precios en tiempo real (Bid, Ask, Último precio) */
+  async getMarketDataSnapshot(conids: number[]): Promise<IBKRMarketData[]> {
+    const fields = "31,55,84,86,7295,7296,7291";
+    const data = await this.request<Array<Record<string, string | number>>>(
+      `/iserver/marketdata/snapshot?conids=${conids.join(",")}&fields=${fields}`,
+    );
+    return (data ?? []).map(d => ({
+      conid: Number(d.conid),
+      symbol: String(d["55"] ?? ""),
+      lastPrice: parseFloat(String(d["31"] ?? "0").replace("C", "").replace("H", "")) || 0,
+      bidPrice: parseFloat(String(d["84"] ?? "0")) || 0,
+      askPrice: parseFloat(String(d["86"] ?? "0")) || 0,
+      volume: parseFloat(String(d["7295"] ?? "0")) || 0,
+      change: parseFloat(String(d["7296"] ?? "0")) || 0,
+      changePct: parseFloat(String(d["7291"] ?? "0")) || 0,
+    }));
+  }
+
+  /** Obtiene las velas de precio históricas para la toma de decisiones del bot */
+  async getHistoricalData(
+    conid: number,
+    period = "1y",
+    bar = "1d",
+  ): Promise<IBKRHistoricalBar[]> {
+    const path = `/iserver/marketdata/history?conid=${conid}&period=${period}&bar=${bar}&outsideRth=false`;
+    const maxAttempts = 3;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const data = await this.request<{ data?: Array<Record<string, unknown>> }>(path);
+
+        return (data?.data ?? [])
+          .map((item) => ({
+            t: Number(item.t ?? 0),
+            o: Number(item.o ?? 0),
+            h: Number(item.h ?? 0),
+            l: Number(item.l ?? 0),
+            c: Number(item.c ?? 0),
+            v: Number(item.v ?? 0),
+          }))
+          .filter((item) =>
+            [item.o, item.h, item.l, item.c].every(
+              (value) => Number.isFinite(value) && value > 0,
+            ),
+          );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const transient = message.includes("500:") || message.includes("503:");
+
+        if (!transient || attempt === maxAttempts) throw error;
+
+        const delayMs = attempt * 1500;
+        logger.warn({ conid, attempt, delayMs, err: error }, "Histórico no disponible temporalmente; reintentando");
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    return [];
+  }
+
+  /**
+   * Envía una orden completa tipo Bracket (Entrada + Take Profit + Stop Loss adjuntos)
+   * NOTA: Actualmente requiere `req.quantity` > 0. Para operar con $4 USD, este método debe
+   * aceptar fracciones o un parámetro de efectivo (`cashQty`).
+   */
+  async placeBracketOrder(
+    req: IBKROrderRequest & {
+      takeProfitPrice: number;
+      stopLossPrice: number;
+    },
+  ): Promise<{ orderId?: number; message?: string; replyId?: string }> {
+    const acct = this.accountId || (await this.getAccounts())[0];
+
+    if (!acct) throw new Error("IBKR no devolvió una cuenta operable");
+
+    // Validación que actualmente bloquea compras si la cantidad es menor a 1 acción
+    if ((!req.quantity || req.quantity <= 0) && !req.cashQty && !req.fxQTY) {
+      throw new Error(`Cantidad o saldo inválido para orden bracket: ${req.quantity}`);
+    }
+
+    const cOID = `AEGIS-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const exitSide = req.side === "BUY" ? "SELL" : "BUY";
+
+    // Construcción del paquete de órdenes (Padre e Hijas para Take Profit y Stop Loss)
+    const parentOrder: Record<string, unknown> = {
+      acctId: acct,
+      conid: req.conid,
+      cOID,
+      orderType: req.orderType,
+      side: req.side,
+      tif: req.tif,
+      referrer: req.referrer ?? "AEGIS-Agent",
+    };
+
+    // Asignación de cantidad según formato disponible
+    if (req.cashQty) {
+      parentOrder.cashQty = req.cashQty; // Soporte para operar por dólares (ej. $3.30)
+    } else if (req.fxQTY) {
+      parentOrder.fxQTY = req.fxQTY;     // Soporte para fracciones de acción
+    } else {
+      parentOrder.quantity = req.quantity;
+    }
+
+    if (req.price !== undefined) parentOrder.price = req.price;
+
+    const orders = [
+      parentOrder,
+      {
+        acctId: acct,
+        conid: req.conid,
+        parentId: cOID,
+        orderType: "LMT",
+        side: exitSide,
+        quantity: req.quantity,
+        price: req.takeProfitPrice,
+        tif: "GTC",
+        referrer: req.referrer ?? "AEGIS-Agent-TP",
+      },
+      {
+        acctId: acct,
+        conid: req.conid,
+        parentId: cOID,
+        orderType: "STP",
+        side: exitSide,
+        quantity: req.quantity,
+        price: req.stopLossPrice,
+        tif: "GTC",
+        referrer: req.referrer ?? "AEGIS-Agent-SL",
+      },
+    ];
+
+    logger.info({ accountId: acct, conid: req.conid, cOID }, "Enviando orden Bracket a IBKR");
+
+    const data = await this.request<Array<{ order_id?: number; id?: string; message?: string[] }>>(
+      `/iserver/account/${acct}/orders`,
+      "POST",
+      { orders },
+    );
+
+    const first = data?.[0] ?? {};
+    if (first.id) return { orderId: first.order_id, replyId: first.id, message: first.message?.[0] };
+    if (!first.order_id) throw new Error(`IBKR no devolvió orderId para bracket. Respuesta: ${JSON.stringify(data)}`);
+
+    return { orderId: first.order_id, message: first.message?.[0] };
+  }
+
+  /**
+   * Envía una orden simple a IBKR.
+   * Modificado para aceptar compras fraccionadas mediante cashQty.
+   */
+  async placeOrder(req: IBKROrderRequest): Promise<{ orderId?: number; message?: string; replyId?: string }> {
+    const acct = this.accountId || (await this.getAccounts())[0];
+
+    // Mapeo dinámico del payload para dar soporte a montos fijos en dólares ($4 USD)
+    const orderItem: Record<string, unknown> = {
+      conid: req.conid,
+      orderType: req.orderType,
+      side: req.side,
+      price: req.price,
+      auxPrice: req.auxPrice,
+      tif: req.tif,
+      referrer: req.referrer ?? "AEGIS",
+      useAdaptive: false,
+    };
+
+    if (req.cashQty) {
+      orderItem.cashQty = req.cashQty; // Permite ejecutar la compra en base al capital disponible
+    } else if (req.fxQTY) {
+      orderItem.fxQTY = req.fxQTY;
+    } else {
+      orderItem.quantity = req.quantity;
+    }
+
+    const payload = { orders: [orderItem] };
+
+    const data = await this.request<Array<{ order_id?: number; id?: string; message?: string[] }>>(
+      `/iserver/account/${acct}/orders`,
+      "POST",
+      payload,
+    );
+
+    const first = data?.[0] ?? {};
+    return {
+      orderId: first.order_id,
+      replyId: first.id,
+      message: first.message?.[0],
+    };
+  }
+
+  /**
+   * Responde a confirmaciones obligatorias de IBKR ("What-if").
+   * Ocurre con frecuencia cuando se envían órdenes con fraccionamiento o bajo capital.
+   */
+  async confirmOrderReply(replyId: string): Promise<{
+    orderId?: number;
+    orderStatus?: string;
+    replyId?: string;
+    message?: string;
+  }> {
+    const data = await this.request<
+      Array<{
+        order_id?: string | number;
+        id?: string;
+        message?: string[];
+        order_status?: string;
+      }>
+    >(`/iserver/reply/${replyId}`, "POST", { confirmed: true });
+
+    const first = data?.[0] ?? {};
+    const normalizedOrderId =
+      first.order_id !== undefined && Number.isFinite(Number(first.order_id))
+        ? Number(first.order_id)
+        : undefined;
+
+    return {
+      orderId: normalizedOrderId,
+      orderStatus: first.order_status,
+      replyId: first.id,
+      message: first.message?.[0],
+    };
+  }
+
+  /** Cancela una orden activa usando su ID */
+  async cancelOrder(orderId: number): Promise<boolean> {
+    const acct = this.accountId || (await this.getAccounts())[0];
+    try {
+      await this.request(`/iserver/account/${acct}/order/${orderId}`, "DELETE");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** Construye una instancia del cliente leyendo la configuración desde la base de datos */
+export async function getIBKRClientFromConfig(): Promise<IBKRClient | null> {
+  try {
+    const { db, ibkrConfigTable } = await import("@workspace/db");
+    const { eq } = await import("drizzle-orm");
+    const rows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+    if (!rows.length) return null;
+    const cfg = rows[0];
+    if (!cfg.gatewayUrl) return null;
+    return new IBKRClient(cfg.gatewayUrl, cfg.accountId ?? "");
+  } catch (err) {
+    logger.error({ err }, "Fallo al crear el cliente de IBKR desde la configuración de la BD");
+    return null;
+  }
+}

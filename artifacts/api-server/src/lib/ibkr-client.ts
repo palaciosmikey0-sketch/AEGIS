@@ -89,12 +89,24 @@ export class IBKRClient {
   private session: string | null = null;
   private sessionPromise: Promise<string | null> | null = null;
 
-  constructor(gatewayUrl: string, accountId: string) {
-    // Normalize: strip trailing slash
+  // constructor(gatewayUrl: string, accountId: string) {
+  //   // Normalize: strip trailing slash
+  //   this.baseUrl = gatewayUrl.replace(/\/$/, "") + "/v1/api";
+  //   this.accountId = accountId;
+  // }
+
+  constructor(
+    gatewayUrl: string,
+    accountId: string,
+    initialSession?: string,
+  ) {
     this.baseUrl = gatewayUrl.replace(/\/$/, "") + "/v1/api";
     this.accountId = accountId;
-  }
 
+    if (initialSession) {
+      this.session = initialSession;
+    }
+  }
   /**
    * Obtain or refresh the IBKR brokerage session.
    *
@@ -279,7 +291,7 @@ export class IBKRClient {
     return res.json() as Promise<T>;
   }
 
-  /** Check if the IBKR brokerage session is authenticated */
+  /** Check IBKR authentication without requiring a brokerage API cookie first */
   async checkAuthStatus(): Promise<{
     authenticated: boolean;
     competing: boolean;
@@ -287,19 +299,58 @@ export class IBKRClient {
     connected?: boolean;
     established?: boolean;
   }> {
+    const url = `${this.baseUrl}/iserver/auth/status`;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
+
     try {
-      const data = await this.request<{
-        authenticated: boolean;
-        competing: boolean;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "AEGIS-TradingAgent/1.0",
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(12_000),
+        // @ts-expect-error node/https agent compatibility
+        agent: isLocal ? localAgent : undefined,
+      });
+
+      if (res.status === 401) {
+        return {
+          authenticated: false,
+          competing: false,
+          connected: false,
+          established: false,
+          message: "IBKR Gateway respondió 401 Unauthorized",
+        };
+      }
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return {
+          authenticated: false,
+          competing: false,
+          connected: false,
+          established: false,
+          message: `IBKR auth status → ${res.status}: ${text}`,
+        };
+      }
+
+      const data = await res.json() as {
+        authenticated?: boolean;
+        competing?: boolean;
         message?: string;
         connected?: boolean;
         established?: boolean;
-      }>(
-        "/iserver/auth/status",
-        "POST",
-      );
+      };
 
-      return data;
+      return {
+        authenticated: data.authenticated === true,
+        competing: data.competing === true,
+        message: data.message,
+        connected: data.connected,
+        established: data.established,
+      };
     } catch (err) {
       logger.warn({ err }, "IBKR auth status check failed");
 
@@ -320,27 +371,41 @@ export class IBKRClient {
    * The old /iserver/reauthenticate endpoint is not used.
    */
   async reauthenticate(): Promise<boolean> {
-    try {
-      const session = await this.ensureSession();
+    const url = `${this.baseUrl}/iserver/auth/ssodh/init`;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
 
-      if (!session) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "AEGIS-TradingAgent/1.0",
+        },
+        body: JSON.stringify({
+          publish: true,
+          compete: true,
+        }),
+        signal: AbortSignal.timeout(12_000),
+        // @ts-expect-error node/https agent compatibility
+        agent: isLocal ? localAgent : undefined,
+      });
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        logger.warn(
+          { status: res.status, text },
+          "IBKR brokerage session initialization failed",
+        );
         return false;
       }
 
-      const data = await this.request<{
+      const data = await res.json() as {
         authenticated?: boolean;
         competing?: boolean;
         connected?: boolean;
         established?: boolean;
         message?: string;
-      }>(
-        "/iserver/auth/ssodh/init",
-        "POST",
-        {
-          publish: true,
-          compete: true,
-        },
-      );
+      };
 
       if (data.authenticated === true) {
         logger.info(
@@ -352,22 +417,16 @@ export class IBKRClient {
           },
           "IBKR brokerage session authenticated",
         );
-
         return true;
       }
 
-      logger.warn(
-        { data },
-        "IBKR brokerage session is not authenticated",
-      );
-
+      logger.warn({ data }, "IBKR brokerage session is not authenticated");
       return false;
     } catch (err) {
       logger.warn(
         { err },
         "IBKR brokerage session initialization failed",
       );
-
       return false;
     }
   }

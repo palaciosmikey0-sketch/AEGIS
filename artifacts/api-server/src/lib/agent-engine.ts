@@ -578,6 +578,14 @@ async function runAgentCycle(): Promise<void> {
      *
      * Todo eso pertenece al agente IA.
      */
+    const ibkrStatus = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+    const ibkr = ibkrStatus[0];
+
+    if (!ibkr?.connected) {
+      await addLog("warning", "ibkr", "Ciclo IA omitido: IBKR no está conectado/autenticado.");
+      return;
+    }
+
     const plan = await prepareAITradingPlan();
 
     const positions = Array.isArray(plan.decision.positions)
@@ -836,17 +844,29 @@ async function runAgentCycle(): Promise<void> {
       const entry = selected.price;
       const isBuy = position.side === "BUY";
 
-      const stopLossPct =
-        Number.isFinite(Number(position.stopLossPct)) &&
-        Number(position.stopLossPct) > 0
-          ? Number(position.stopLossPct)
-          : plan.risk.stopLossPct;
+      /*
+       * Las posiciones ya vienen validadas por el orquestador.
+       * No se permiten brackets sin protección.
+       */
+      const stopLossPct = Number(position.stopLossPct);
+      const takeProfitPct = Number(position.takeProfitPct);
 
-      const takeProfitPct =
-        Number.isFinite(Number(position.takeProfitPct)) &&
-        Number(position.takeProfitPct) > 0
-          ? Number(position.takeProfitPct)
-          : plan.risk.takeProfitPct;
+      if (
+        !Number.isFinite(stopLossPct) ||
+        stopLossPct <= 0 ||
+        !Number.isFinite(takeProfitPct) ||
+        takeProfitPct <= 0 ||
+        takeProfitPct <= stopLossPct
+      ) {
+        await addLog(
+          "error",
+          "risk",
+          `NO TRADE ${position.symbol}: SL/TP inválidos. SL=${stopLossPct}% TP=${takeProfitPct}%`,
+          position.symbol,
+          { position },
+        );
+        continue;
+      }
 
       const stopLossPrice = Number(
         (
@@ -908,7 +928,15 @@ async function runAgentCycle(): Promise<void> {
         limitPrice: takeProfitPrice,
       });
 
-      const probability = Number(position.probability);
+      const rawProbability = Number(position.probability);
+
+      const probability =
+        Number.isFinite(rawProbability) &&
+        rawProbability > 0 &&
+        rawProbability <= 1
+          ? rawProbability * 100
+          : rawProbability;
+
       const expectedNetProfit = Number(
         position.expectedNetProfitUsd,
       );
@@ -916,7 +944,7 @@ async function runAgentCycle(): Promise<void> {
       await addLog(
         "trade",
         "order",
-        `ORDEN IA ENVIADA: ${brokerSide} ${quantity} ${selected.symbol} | prob ${(probability * 100).toFixed(1)}% | asignación $${actualCapitalAllocation.toFixed(4)} | leverage ${leverageRatio.toFixed(2)}x | TP $${takeProfitPrice} | SL $${stopLossPrice} | EV neta $${expectedNetProfit.toFixed(4)}`,
+        `ORDEN IA ENVIADA: ${brokerSide} ${quantity} ${selected.symbol} | prob ${probability.toFixed(1)}% | asignación $${actualCapitalAllocation.toFixed(4)} | leverage ${leverageRatio.toFixed(2)}x | TP $${takeProfitPrice} | SL $${stopLossPrice} | EV neta $${expectedNetProfit.toFixed(4)}`,
         selected.symbol,
         {
           ibkrOrderId: confirmedOrderId,

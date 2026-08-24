@@ -722,16 +722,52 @@ async function decideTrade(
    * Solamente elimina respuestas IA imposibles de ejecutar.
    */
 
-  const positions = aiPositions.filter((position: any) => {
-    if (!position || typeof position !== "object") return false;
+  const positions = aiPositions
+    .map((position: any) => {
+      if (!position || typeof position !== "object") return null;
+
+      const rawProbability = Number(position.probability);
+
+      const normalizedProbability =
+        Number.isFinite(rawProbability) &&
+        rawProbability > 0 &&
+        rawProbability <= 1
+          ? rawProbability * 100
+          : rawProbability;
+
+      return {
+        ...position,
+        probability: normalizedProbability,
+      };
+    })
+    .filter((position: any) => {
+      if (!position || typeof position !== "object") return false;
 
     const symbol = String(position.symbol || "").trim();
     const side = String(position.side || "").toUpperCase();
-    const probability = Number(position.probability);
+    /*
+     * Normalización defensiva de probability.
+     *
+     * La IA puede devolver:
+     *   0.70  -> 70%
+     *   70    -> 70%
+     *
+     * Internamente utilizamos SIEMPRE porcentaje 0-100.
+     */
+    const rawProbability = Number(position.probability);
+
+    const probability =
+      Number.isFinite(rawProbability) && rawProbability > 0 && rawProbability <= 1
+        ? rawProbability * 100
+        : rawProbability;
+
     const allocationPct = Number(position.capitalAllocationPct);
     const allocationUsd = Number(position.capitalAllocationUsd);
     const leverage = Number(position.leverageRatio);
     const expectedNetProfit = Number(position.expectedNetProfitUsd);
+
+    const stopLossPct = Number(position.stopLossPct);
+    const takeProfitPct = Number(position.takeProfitPct);
 
     if (!symbol) return false;
 
@@ -746,6 +782,25 @@ async function decideTrade(
     if (!Number.isFinite(leverage) || leverage < 1) return false;
 
     if (!Number.isFinite(expectedNetProfit) || expectedNetProfit <= 0) {
+      return false;
+    }
+
+    /*
+     * Toda posición ejecutable DEBE traer protección explícita.
+     */
+    if (!Number.isFinite(stopLossPct) || stopLossPct <= 0) {
+      return false;
+    }
+
+    if (!Number.isFinite(takeProfitPct) || takeProfitPct <= 0) {
+      return false;
+    }
+
+    if (takeProfitPct <= stopLossPct) {
+      return false;
+    }
+
+    if (stopLossPct > 20 || takeProfitPct > 50) {
       return false;
     }
 
@@ -779,7 +834,31 @@ async function decideTrade(
     };
   }
 
-  const primary = positions[0];
+  /*
+   * Normalizamos y limitamos la protección POR POSICIÓN.
+   * No dependemos de decision.stopLossPct/takeProfitPct porque
+   * la ejecución real utiliza positions[].
+   */
+  const normalizedPositions = positions.map((position: any) => {
+    const stopLossPct = Math.max(
+      0.5,
+      Math.min(Number(position.stopLossPct), 20),
+    );
+
+    const takeProfitPct = Math.max(
+      stopLossPct * 1.5,
+      Math.min(Number(position.takeProfitPct), 50),
+    );
+
+    return {
+      ...position,
+      stopLossPct,
+      takeProfitPct,
+      probability: Number(position.probability),
+    };
+  });
+
+  const primary = normalizedPositions[0];
 
   const selectedEvaluation = evaluations.find(
     (evaluation: any) =>
@@ -831,7 +910,7 @@ async function decideTrade(
       "Evaluación de riesgo realizada por el agente IA.",
     ),
     candidateEvaluations: evaluations,
-    positions,
+    positions: normalizedPositions,
   };
 }
 
@@ -918,7 +997,27 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   const capital = ibkrAvailableCapital;
 
   // Keep the broker buying power separately for information/risk reporting.
-  const risk = buildDynamicRiskPlan(capital, ibkrAvailableCapital);
+  /*
+   * CAPITAL REAL Y BUYING POWER SON DOS CONCEPTOS DISTINTOS.
+   *
+   * capital:
+   *   dinero/equity disponible de la cuenta.
+   *
+   * buyingPower:
+   *   capacidad operativa que IBKR permite utilizar,
+   *   incluyendo el efecto del margen cuando corresponda.
+   *
+   * La IA recibe ambos valores por separado.
+   */
+  const effectiveBuyingPower =
+    buyingPower > 0
+      ? Math.max(buyingPower, capital)
+      : capital;
+
+  const risk = buildDynamicRiskPlan(
+    capital,
+    effectiveBuyingPower,
+  );
   // La gestión de riesgo pertenece únicamente a esta sesión.
   // NO se persiste en riskSettingsTable.
   

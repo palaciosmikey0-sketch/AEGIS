@@ -81,7 +81,25 @@ router.post("/config/ibkr/test", async (req, res): Promise<void> => {
 if (config.gatewayUrl) {
   try {
     const client = new IBKRClient(config.gatewayUrl, config.accountId);
-    const authStatus = await client.checkAuthStatus();
+    // const initialSession =
+    //   typeof req.body?.ibkrSession === "string"
+    //     ? req.body.ibkrSession
+    //     : undefined;
+
+    // const client = new IBKRClient(
+    //   config.gatewayUrl,
+    //   config.accountId,
+    //   initialSession,
+    // );
+    let authStatus = await client.checkAuthStatus();
+
+    // Si el estado inicial no está autenticado, intentar inicializar
+    // la sesión antes de declarar la conexión como fallida.
+    if (!authStatus.authenticated) {
+      await client.reauthenticate();
+      authStatus = await client.checkAuthStatus();
+    }
+
     const latencyMs = Date.now() - start;
 
     if (!authStatus.authenticated) {
@@ -176,6 +194,16 @@ if (config.gatewayUrl) {
   // Live mode: real connection to IBKR Client Portal Gateway
   try {
     const client = new IBKRClient(config.gatewayUrl, config.accountId);
+    // const initialSession =
+    //   typeof req.body?.ibkrSession === "string"
+    //     ? req.body.ibkrSession
+    //     : undefined;
+
+    // const client = new IBKRClient(
+    //   config.gatewayUrl,
+    //   config.accountId,
+    //   initialSession,
+    // );
     const authStatus = await client.checkAuthStatus();
     const latencyMs = Date.now() - start;
 
