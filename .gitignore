@@ -47,3 +47,19 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+id_ecdsa
+credentials.json
+client_secret*.json
+service-account*.json
+node_modules/
+.pnpm-store/
+dist/
+!.env.example

@@ -21,7 +21,9 @@ export default function Config() {
   const { data: risk, isLoading: riskLoading } = useGetRiskSettings({
     query: {
       queryKey: getGetRiskSettingsQueryKey(),
-      refetchInterval: 10000,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      refetchOnMount: false,
     },
   });
   const updateIBKR = useUpdateIBKRConfig();

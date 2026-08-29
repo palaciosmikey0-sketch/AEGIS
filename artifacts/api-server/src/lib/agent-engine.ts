@@ -491,8 +491,6 @@ export async function getConfiguredMarketData(symbol: string) {
 
   if (
     auth.authenticated !== true ||
-    auth.established !== true ||
-    auth.connected !== true ||
     auth.competing === true
   ) {
     await db
@@ -501,20 +499,11 @@ export async function getConfiguredMarketData(symbol: string) {
       .where(eq(ibkrConfigTable.id, "singleton"));
 
     throw new Error(
-      `Sesión IBKR no operable. authenticated=${auth.authenticated} established=${auth.established} connected=${auth.connected} competing=${auth.competing}`
+      `Sesión IBKR no operable. authenticated=${auth.authenticated} competing=${auth.competing} established=${auth.established} connected=${auth.connected}`
     );
   }
 
-  try {
-    return await getMarketDataFromIBKR(symbol, client);
-  } catch (error) {
-    await db
-      .update(ibkrConfigTable)
-      .set({ connected: false })
-      .where(eq(ibkrConfigTable.id, "singleton"));
-
-    throw error;
-  }
+  return await getMarketDataFromIBKR(symbol, client);
 }
 
 export function getWatchlistSymbols(): string[] {

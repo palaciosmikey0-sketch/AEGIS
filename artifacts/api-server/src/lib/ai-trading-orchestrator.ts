@@ -1,4 +1,4 @@
-import { db, ibkrConfigTable } from "@workspace/db";
+import { db, ibkrConfigTable, riskSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient, type IBKRHistoricalBar } from "./ibkr-client";
 import { logger } from "./logger";
@@ -6,27 +6,17 @@ import { logger } from "./logger";
 export const OPEN_COMMISSION_USD = 0.35;
 export const CLOSE_COMMISSION_USD = 0.35;
 export const ROUND_TRIP_COMMISSION_USD = OPEN_COMMISSION_USD + CLOSE_COMMISSION_USD;
-export const MIN_AI_PROBABILITY = 0.70;
 
 const DEFAULT_MODEL = process.env.OPENAI_AGENT_MODEL || "gpt-5.1";
-const DEFAULT_UNIVERSE = [
-  "HTZ", "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META",
-  "SPY", "QQQ", "IWM", "BAC", "XOM", "GLD",
-];
-
 export interface DynamicRiskPlan {
   capitalUsd: number;
   buyingPowerUsd: number;
   capitalPerCycleUsd: number;
-  maxPositionSizePct: number;
-  maxDailyLossPct: number;
-  maxOpenPositions: number;
   stopLossPct: number;
   takeProfitPct: number;
   maxLeverageRatio: number;
   fractionalSharesEnabled: boolean;
   allowShort: boolean;
-  minimumProbability: number;
   commissionOpenUsd: number;
   commissionCloseUsd: number;
   reason: string;
@@ -102,7 +92,7 @@ function analyzeHistory(symbol: string, bars: IBKRHistoricalBar[]): QuantCandida
   };
 }
 
-function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number): DynamicRiskPlan {
+function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number, maxLeverageRatio: number): DynamicRiskPlan {
   const capital = Math.max(
     0,
     Math.min(
@@ -132,21 +122,13 @@ function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number): Dynam
    * El valor operativo de maxOpenPositions se deja amplio para que
    * no limite artificialmente la selección de candidatos de la IA.
    */
-  const maxOpenPositions = Number.POSITIVE_INFINITY;
 
   return {
     capitalUsd: capital,
     buyingPowerUsd,
     capitalPerCycleUsd: capital,
 
-    // La IA determina cuánto capital asignar a cada oportunidad.
-    maxPositionSizePct: 100,
-
-    // No existe una tabla fija de pérdida diaria basada en capital.
-    maxDailyLossPct: 100,
-
     // La IA determina cuántas oportunidades válidas utilizar.
-    maxOpenPositions,
 
     // La IA determina SL/TP según el candidato y sus condiciones.
     stopLossPct: 0,
@@ -154,14 +136,16 @@ function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number): Dynam
 
     // El apalancamiento NO se activa automáticamente.
     // La IA debe justificar si resulta rentable y razonable.
-    maxLeverageRatio: Number.POSITIVE_INFINITY,
+    maxLeverageRatio:
+      Number.isFinite(maxLeverageRatio) && maxLeverageRatio >= 1
+        ? maxLeverageRatio
+        : 1,
 
     fractionalSharesEnabled: true,
 
     // No se fuerza short selling.
     allowShort: false,
 
-    minimumProbability: 0.55,
 
     commissionOpenUsd: OPEN_COMMISSION_USD,
     commissionCloseUsd: CLOSE_COMMISSION_USD,
@@ -539,21 +523,30 @@ async function decideTrade(
     "Debes crear conceptualmente:",
     "positions = []",
     "",
-    "Primera etapa:",
-    "buscar oportunidades con probability >= 70%.",
+    "SELECCION AUTONOMA DE PROBABILIDAD:",
     "",
-    "Si todavía existe capacidad razonable y no existen suficientes",
-    "oportunidades válidas >=70%, puedes estudiar las oportunidades",
-    "restantes con probability >=60%.",
     "",
-    "Si todavía existe capacidad razonable y no existen suficientes",
-    "oportunidades válidas >=60%, puedes estudiar las oportunidades",
-    "restantes con probability >=55%.",
+    "La probabilidad mínima aceptable de una oportunidad es 55%.",
+    "Nunca selecciones ni ejecutes una oportunidad inferior a 55%.",
     "",
-    "Después de evaluar el nivel >=55%, STOP.",
+    "Dentro de ese límite, determina AUTONOMAMENTE el nivel de",
+    "probabilidad que debe exigirse en este ciclo.",
     "",
-    "NO busques oportunidades inferiores a 55%.",
-    "NO bajes artificialmente probability.",
+    "Puedes exigir una probabilidad alta cuando las condiciones sean",
+    "favorables y solamente seleccionar las oportunidades de mayor",
+    "convicción.",
+    "",
+    "Puedes aceptar oportunidades desde 55% cuando el análisis conjunto",
+    "de expectativa matemática, riesgo, capital disponible, volatilidad,",
+    "noticias y condiciones del mercado justifique hacerlo.",
+    "",
+    "El umbral utilizado NO debe ser estático ni predeterminado.",
+    "Debe ser una decisión del agente IA para este ciclo concreto.",
+    "",
+    "NO reduzcas artificialmente la probability de ningún candidato.",
+    "NO aumentes artificialmente la probability de ningún candidato.",
+    "NO selecciones una oportunidad solamente para llenar capacidad.",
+    "Si las condiciones no justifican una operación, devuelve NO_TRADE.",
     "NO inventes candidatos.",
     "NO inventes precios.",
     "NO inventes capital.",
@@ -728,7 +721,14 @@ async function decideTrade(
 
       const rawProbability = Number(position.probability);
 
-      const normalizedProbability =
+      /*
+       * La IA puede devolver probability como:
+       *   0.70 -> 70%
+       *   70   -> 70%
+       *
+       * Internamente utilizamos porcentaje 0-100.
+       */
+      const probability =
         Number.isFinite(rawProbability) &&
         rawProbability > 0 &&
         rawProbability <= 1
@@ -737,79 +737,92 @@ async function decideTrade(
 
       return {
         ...position,
-        probability: normalizedProbability,
+        probability,
       };
     })
     .filter((position: any) => {
       if (!position || typeof position !== "object") return false;
 
-    const symbol = String(position.symbol || "").trim();
-    const side = String(position.side || "").toUpperCase();
-    /*
-     * Normalización defensiva de probability.
-     *
-     * La IA puede devolver:
-     *   0.70  -> 70%
-     *   70    -> 70%
-     *
-     * Internamente utilizamos SIEMPRE porcentaje 0-100.
-     */
-    const rawProbability = Number(position.probability);
+      const symbol = String(position.symbol || "").trim();
+      const side = String(position.side || "").toUpperCase();
 
-    const probability =
-      Number.isFinite(rawProbability) && rawProbability > 0 && rawProbability <= 1
-        ? rawProbability * 100
-        : rawProbability;
+      const probability = Number(position.probability);
+      const allocationPct = Number(position.capitalAllocationPct);
+      const allocationUsd = Number(position.capitalAllocationUsd);
+      const leverage = Number(position.leverageRatio);
+      const expectedNetProfit = Number(position.expectedNetProfitUsd);
 
-    const allocationPct = Number(position.capitalAllocationPct);
-    const allocationUsd = Number(position.capitalAllocationUsd);
-    const leverage = Number(position.leverageRatio);
-    const expectedNetProfit = Number(position.expectedNetProfitUsd);
+      const stopLossPct = Number(position.stopLossPct);
+      const takeProfitPct = Number(position.takeProfitPct);
 
-    const stopLossPct = Number(position.stopLossPct);
-    const takeProfitPct = Number(position.takeProfitPct);
+      if (!symbol) return false;
 
-    if (!symbol) return false;
+      if (side !== "BUY" && side !== "SELL") return false;
 
-    if (side !== "BUY" && side !== "SELL") return false;
+      /*
+       * 55% es el límite inferior absoluto de seguridad.
+       *
+       * NO significa que la IA deba buscar exactamente 55%.
+       * La IA decide dinámicamente qué nivel de convicción exige
+       * en cada ciclo.
+       */
+      if (!Number.isFinite(probability) || probability < 55) return false;
 
-    if (!Number.isFinite(probability) || probability < 55) return false;
+      if (!Number.isFinite(allocationPct) || allocationPct <= 0) {
+        return false;
+      }
 
-    if (!Number.isFinite(allocationPct) || allocationPct <= 0) return false;
+      if (!Number.isFinite(allocationUsd) || allocationUsd <= 0) {
+        return false;
+      }
 
-    if (!Number.isFinite(allocationUsd) || allocationUsd <= 0) return false;
+      if (!Number.isFinite(leverage) || leverage < 1) {
+        return false;
+      }
 
-    if (!Number.isFinite(leverage) || leverage < 1) return false;
+      if (leverage > Number(risk.maxLeverageRatio)) {
+        logger.warn(
+          {
+            symbol,
+            leverage,
+            maxLeverageRatio: risk.maxLeverageRatio,
+          },
+          "AI position rejected: leverage exceeds configured maximum",
+        );
+        return false;
+      }
 
-    if (!Number.isFinite(expectedNetProfit) || expectedNetProfit <= 0) {
-      return false;
-    }
+      if (
+        !Number.isFinite(expectedNetProfit) ||
+        expectedNetProfit <= 0
+      ) {
+        return false;
+      }
 
-    /*
-     * Toda posición ejecutable DEBE traer protección explícita.
-     */
-    if (!Number.isFinite(stopLossPct) || stopLossPct <= 0) {
-      return false;
-    }
+      /*
+       * Toda posición ejecutable DEBE traer protección explícita.
+       */
+      if (!Number.isFinite(stopLossPct) || stopLossPct <= 0) {
+        return false;
+      }
 
-    if (!Number.isFinite(takeProfitPct) || takeProfitPct <= 0) {
-      return false;
-    }
+      if (!Number.isFinite(takeProfitPct) || takeProfitPct <= 0) {
+        return false;
+      }
 
-    if (takeProfitPct <= stopLossPct) {
-      return false;
-    }
+      if (takeProfitPct <= stopLossPct) {
+        return false;
+      }
 
-    if (stopLossPct > 20 || takeProfitPct > 50) {
-      return false;
-    }
+      if (allocationPct > 100) return false;
 
-    if (allocationPct > 100) return false;
+      if (allocationUsd > Number(risk.buyingPowerUsd)) {
+        return false;
+      }
 
-    if (allocationUsd > Number(risk.buyingPowerUsd)) return false;
+      return true;
+    });
 
-    return true;
-  });
 
   if (String(parsed.decision || "").toUpperCase() !== "TRADE" ||
       positions.length === 0) {
@@ -835,28 +848,20 @@ async function decideTrade(
   }
 
   /*
-   * Normalizamos y limitamos la protección POR POSICIÓN.
-   * No dependemos de decision.stopLossPct/takeProfitPct porque
-   * la ejecución real utiliza positions[].
+   * La protección SL/TP pertenece a la decisión de cada posición IA.
+   * El backend NO modifica los valores decididos por la IA.
+   *
+   * Solamente se conservaron las validaciones estructurales:
+   * - SL debe existir y ser positivo.
+   * - TP debe existir y ser positivo.
+   * - TP debe ser superior al SL.
    */
-  const normalizedPositions = positions.map((position: any) => {
-    const stopLossPct = Math.max(
-      0.5,
-      Math.min(Number(position.stopLossPct), 20),
-    );
-
-    const takeProfitPct = Math.max(
-      stopLossPct * 1.5,
-      Math.min(Number(position.takeProfitPct), 50),
-    );
-
-    return {
-      ...position,
-      stopLossPct,
-      takeProfitPct,
-      probability: Number(position.probability),
-    };
-  });
+  const normalizedPositions = positions.map((position: any) => ({
+    ...position,
+    probability: Number(position.probability),
+    stopLossPct: Number(position.stopLossPct),
+    takeProfitPct: Number(position.takeProfitPct),
+  }));
 
   const primary = normalizedPositions[0];
 
@@ -1014,29 +1019,77 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
       ? Math.max(buyingPower, capital)
       : capital;
 
+  const riskSettingsRows = await db
+    .select()
+    .from(riskSettingsTable)
+    .where(eq(riskSettingsTable.id, "singleton"));
+
+  const configuredMaxLeverage = Number(
+    riskSettingsRows[0]?.maxLeverageRatio,
+  );
+
+  const maxLeverageRatio =
+    Number.isFinite(configuredMaxLeverage) && configuredMaxLeverage >= 1
+      ? configuredMaxLeverage
+      : 1;
+
   const risk = buildDynamicRiskPlan(
     capital,
     effectiveBuyingPower,
+    maxLeverageRatio,
   );
   // La gestión de riesgo pertenece únicamente a esta sesión.
   // NO se persiste en riskSettingsTable.
   
-  await Promise.all(["Inicialización IA: capital leído de IBKR", `Gestión de riesgo generada: $${risk.capitalUsd.toFixed(2)}, ${risk.maxOpenPositions} posición(es)`, "Analizando histórico de mercado real de IBKR"].map(async message => logger.info(message)));
+  await Promise.all(["Inicialización IA: capital leído de IBKR", `Gestión de riesgo generada: $${risk.capitalUsd.toFixed(2)}`, "Analizando histórico de mercado real de IBKR"].map(async message => logger.info(message)));
+
+  // ============================================================
+  // DESCUBRIMIENTO DINÁMICO MEDIANTE IBKR MARKET SCANNER
+  // ============================================================
+  // No existe un universo fijo de símbolos.
+  //
+  // IBKR descubre dinámicamente los instrumentos activos del mercado
+  // y devuelve directamente symbol + conid.
+  //
+  // El conid devuelto por el scanner se reutiliza para obtener el
+  // histórico. No hacemos searchContract() nuevamente.
+  // ============================================================
+
+  const scannedContracts = await client.runMarketScanner({
+    instrument: "STK",
+    location: "STK.US.MAJOR",
+    type: "MOST_ACTIVE",
+    filter: [],
+  });
+
+  logger.info(
+    {
+      scanner: "MOST_ACTIVE",
+      location: "STK.US.MAJOR",
+      discovered: scannedContracts.length,
+      symbols: scannedContracts.slice(0, 20).map((item) => ({
+        symbol: item.symbol,
+        conid: item.conid,
+      })),
+    },
+    "IBKR dynamic market scanner completed",
+  );
+
+  if (!scannedContracts.length) {
+    throw new Error("IBKR market scanner no devolvió candidatos");
+  }
 
   // Limit concurrent historical-data requests to avoid overwhelming
   // IBKR Client Portal and triggering transient 500/503 responses.
   const results: Array<QuantCandidate | null> = [];
   const historyConcurrency = 3;
 
-  for (let i = 0; i < DEFAULT_UNIVERSE.length; i += historyConcurrency) {
-    const batch = DEFAULT_UNIVERSE.slice(i, i + historyConcurrency);
+  for (let i = 0; i < scannedContracts.length; i += historyConcurrency) {
+    const batch = scannedContracts.slice(i, i + historyConcurrency);
 
     const batchResults = await Promise.all(
-      batch.map(async (symbol) => {
+      batch.map(async (contract) => {
         try {
-          const contract = await client.searchContract(symbol);
-          if (!contract) return null;
-
           const bars = await client.getHistoricalData(
             contract.conid,
             "1y",
@@ -1045,11 +1098,15 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
 
           if (bars.length < 120) return null;
 
-          return analyzeHistory(symbol, bars);
+          return analyzeHistory(contract.symbol, bars);
         } catch (error) {
           logger.warn(
-            { err: error, symbol },
-            "AI initialization skipped symbol",
+            {
+              err: error,
+              symbol: contract.symbol,
+              conid: contract.conid,
+            },
+            "AI initialization skipped scanned symbol",
           );
           return null;
         }
@@ -1058,7 +1115,10 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
 
     results.push(...batchResults);
   }
-  const candidates: QuantCandidate[] = results.filter((c): c is QuantCandidate => c !== null);
+
+  const candidates: QuantCandidate[] =
+    results.filter((c): c is QuantCandidate => c !== null);
+
 
   if (!candidates.length) throw new Error("No hubo datos históricos suficientes de IBKR para analizar el mercado");
 
@@ -1066,15 +1126,19 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   // La IA recibe todos los candidatos y decide cuáles son mejores.
 
   // ============================================================
-  // SELECCION ESCALONADA DE PROBABILIDAD: 70% -> 60% -> 55%
+  // SELECCION AUTONOMA DE LA IA
   // ============================================================
-  // Se revisan TODOS los candidatos antes de seleccionar el nivel.
-  // Primero se intenta >=70%.
-  // Si no hay ninguno elegible, se intenta >=60%.
-  // Si tampoco hay ninguno, se intenta >=55%.
-  // Si ninguno alcanza 55%, no hay operación.
+  // Todos los candidatos reales obtenidos de IBKR se entregan a la IA.
   //
-  // Los candidatos deben tener al menos 20 muestras históricas.
+  // La IA determina dinámicamente:
+  // - qué probabilidad considera suficiente;
+  // - cuántas oportunidades utilizar;
+  // - qué capital asignar;
+  // - qué riesgo asumir;
+  // - qué oportunidades descartar.
+  //
+  // 55% es solamente el límite inferior absoluto de seguridad.
+  // TypeScript NO decide el umbral dinámico de probability de la IA.
   // ============================================================
 
   // ============================================================
@@ -1149,12 +1213,11 @@ let researchSummary: string;
     };
   }
 
-  // La IA es responsable del análisis, cálculos, probabilidad y expectativa.
-  // La aplicación solamente aplica límites operativos de seguridad.
-  const selected = top.find(c => c.symbol === decision.symbol);
-  decision.stopLossPct = Math.max(0.5, Math.min(decision.stopLossPct, 20));
-  decision.takeProfitPct = Math.max(decision.stopLossPct * 1.5, Math.min(decision.takeProfitPct, 50));
-
+  // La IA es responsable del análisis, cálculos, probabilidad,
+  // expectativa, asignación y protección de cada posición.
+  //
+  // El backend solamente valida que la respuesta sea estructuralmente
+  // ejecutable y que respete las restricciones financieras reales.
   return { risk, candidates: top, decision, researchSummary };
 }
 

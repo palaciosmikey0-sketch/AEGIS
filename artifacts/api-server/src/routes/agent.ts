@@ -246,7 +246,7 @@ router.post("/agent/command", async (req, res): Promise<void> => {
       interpretation = "Ejecutar análisis autónomo completo de los agentes IA";
       actions.push("Consultando capital y poder de compra actuales de IBKR");
       const plan = await prepareAITradingPlan();
-      actions.push(`Gestión de riesgo: $${plan.risk.capitalUsd.toFixed(2)} | ${plan.risk.maxOpenPositions} posición(es) | SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}%`);
+      actions.push(`Gestión de riesgo: $${plan.risk.capitalUsd.toFixed(2)} | SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}%`);
       actions.push(`Estrategia IA: ${plan.decision.strategyName}`);
       actions.push(`Veredicto: ${plan.decision.decision} | ${plan.decision.symbol} ${plan.decision.side} | probabilidad ${(plan.decision.probability * 100).toFixed(1)}%`);
       actions.push(plan.decision.reasoning);

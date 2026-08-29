@@ -15,7 +15,12 @@ import {
 export default function Layout({ children }: { children: ReactNode }) {
   const [location] = useLocation();
   const { data: ibkr } = useGetIBKRConfig({
-    query: { queryKey: ["ibkr-config-layout"], refetchInterval: 10000 },
+    query: {
+      queryKey: ["ibkr-config-layout"],
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      refetchOnMount: false,
+    },
   });
 
   const links = [

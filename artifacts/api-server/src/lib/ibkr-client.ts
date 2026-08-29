@@ -383,7 +383,7 @@ export class IBKRClient {
         },
         body: JSON.stringify({
           publish: true,
-          compete: true,
+          compete: false,
         }),
         signal: AbortSignal.timeout(12_000),
         // @ts-expect-error node/https agent compatibility
