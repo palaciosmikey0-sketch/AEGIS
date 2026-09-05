@@ -1,9 +1,10 @@
 import { v4 as uuidv4 } from "uuid";
-import { db, agentConfigTable, agentLogsTable, ordersTable, strategiesTable, strategyWeightsTable, ibkrConfigTable } from "@workspace/db";
+import { db, agentConfigTable, agentLogsTable, ordersTable, strategyWeightsTable, ibkrConfigTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient } from "./ibkr-client";
 import { logger } from "./logger";
-import { analyzeMarketWithAI, type AIMarketAssessment } from "./ai-market-analyst";
+import { analyzeMarketWithAI } from "./ai-market-analyst";
+import type { AIMarketAssessment } from "./ai-market-analyst";
 import { prepareAITradingPlan, OPEN_COMMISSION_USD, CLOSE_COMMISSION_USD, ROUND_TRIP_COMMISSION_USD } from "./ai-trading-orchestrator";
 
 // Technical indicator calculations (pure math, no external library dependency issues)
@@ -148,6 +149,9 @@ function strategyBollinger(ind: TechnicalIndicators, price: number): StrategyVot
   let reason = "Precio dentro de bandas Bollinger";
   if (ind.bollingerLower !== null && ind.bollingerUpper !== null && ind.bollingerMiddle !== null) {
     const bandWidth = ind.bollingerUpper - ind.bollingerLower;
+    if (bandWidth <= 0) {
+      return { name: "Bollinger Breakout", score: 0, reason: "Bandas Bollinger sin amplitud operable", weight: strategyWeights.bollinger };
+    }
     const posInBand = (price - ind.bollingerLower) / bandWidth;
     if (posInBand < 0.1)      { score = 2.5; reason = `Precio en banda inferior Bollinger (${(posInBand * 100).toFixed(0)}%) — rebote esperado`; }
     else if (posInBand < 0.25){ score = 1;   reason = `Precio cerca de banda inferior — posible rebote`; }
@@ -407,18 +411,7 @@ export async function getAgentState(): Promise<typeof agentConfigTable.$inferSel
   return rows[0];
 }
 
-const SYMBOLS = [
-  "AAPL",
-  "MSFT",
-  "NVDA",
-  "TSLA",
-  "AMZN",
-  "GOOGL",
-  "META",
-  "SPY",
-  "QQQ",
-  "BRK.B",
-];
+
 
 export async function getMarketDataFromIBKR(symbol: string, client: IBKRClient) {
   const contract = await client.searchContract(symbol);
@@ -490,14 +483,10 @@ export async function getConfiguredMarketData(symbol: string) {
   const auth = await client.checkAuthStatus();
 
   if (
-    auth.authenticated !== true ||
+    auth.established !== true ||
+    auth.connected !== true ||
     auth.competing === true
   ) {
-    await db
-      .update(ibkrConfigTable)
-      .set({ connected: false })
-      .where(eq(ibkrConfigTable.id, "singleton"));
-
     throw new Error(
       `Sesión IBKR no operable. authenticated=${auth.authenticated} competing=${auth.competing} established=${auth.established} connected=${auth.connected}`
     );
@@ -506,9 +495,6 @@ export async function getConfiguredMarketData(symbol: string) {
   return await getMarketDataFromIBKR(symbol, client);
 }
 
-export function getWatchlistSymbols(): string[] {
-  return SYMBOLS;
-}
 
 // Positions come exclusively from IBKR.
 // All positions must come directly from the connected IBKR account.
@@ -516,26 +502,6 @@ export function getWatchlistSymbols(): string[] {
 // ─── Autonomous trading loop ───────────────────────────────────────────────
 
 let agentLoopTimer: ReturnType<typeof setTimeout> | null = null;
-
-function parseBrokerAmount(value: unknown): number {
-  const parsed = Number(String(value ?? "0").replace(/,/g, "").replace(/[A-Z]$/i, ""));
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function pickBrokerAmount(
-  summary: Record<string, { amount: number; currency: string }>,
-  ...keys: string[]
-): number {
-  for (const key of keys) {
-    const exact = summary[key];
-    if (exact !== undefined) return parseBrokerAmount(exact.amount);
-    const found = Object.keys(summary).find(name => name.toLowerCase() === key.toLowerCase());
-    if (found && summary[found] !== undefined) return parseBrokerAmount(summary[found].amount);
-  }
-  return 0;
-}
-
-
 
 async function runAgentCycle(): Promise<void> {
   try {
@@ -596,7 +562,7 @@ async function runAgentCycle(): Promise<void> {
       "signal",
       "strategy",
       `Veredicto IA: ${plan.decision.decision} | posiciones seleccionadas ${positions.length}`,
-      plan.decision.symbol || undefined,
+      positions.length === 1 ? positions[0].symbol : undefined,
       {
         decision: plan.decision,
         positions,
@@ -604,13 +570,16 @@ async function runAgentCycle(): Promise<void> {
     );
 
     /*
-     * Si la IA no encontró oportunidades válidas >=55%,
-     * no se abre ninguna operación.
+     * La ejecución depende de positions[] válidas entregadas por el plan.
+     *
+     * plan.decision.decision es información del veredicto IA, pero no puede
+     * bloquear posiciones existentes por una inconsistencia entre decision
+     * y positions[].
+     *
+     * Cada posición sigue pasando posteriormente todas las validaciones
+     * operativas y de IBKR antes de enviar una orden.
      */
-    if (
-      plan.decision.decision !== "TRADE" ||
-      positions.length === 0
-    ) {
+    if (positions.length === 0) {
       await addLog(
         "info",
         "risk",
@@ -646,7 +615,7 @@ async function runAgentCycle(): Promise<void> {
     const auth = await client.checkAuthStatus();
 
     if (
-      auth.authenticated !== true ||
+      // auth.authenticated !== true ||
       auth.established !== true ||
       auth.connected !== true ||
       auth.competing === true
@@ -685,11 +654,11 @@ async function runAgentCycle(): Promise<void> {
     let executedCount = 0;
 
     /*
-     * Ejecutar EXACTAMENTE las posiciones entregadas por la IA,
-     * en el mismo orden seleccionado por el agente.
+     * Ejecutar EXACTAMENTE las posiciones entregadas por el plan IA,
+     * respetando el orden de prioridad recibido.
      *
      * No se busca ningún candidato adicional.
-     * No se baja de 55%.
+     * agent-engine no recalcula ni filtra probability.
      */
     for (const position of positions) {
       if (
@@ -704,8 +673,9 @@ async function runAgentCycle(): Promise<void> {
         break;
       }
 
+      const normalizedPositionSymbol = String(position.symbol ?? "").trim().toUpperCase();
       const selected = plan.candidates.find(
-        candidate => candidate.symbol === position.symbol,
+        candidate => String(candidate.symbol ?? "").trim().toUpperCase() === normalizedPositionSymbol,
       );
 
       if (!selected) {

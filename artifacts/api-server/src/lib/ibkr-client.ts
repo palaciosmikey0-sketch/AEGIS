@@ -60,6 +60,12 @@ export interface IBKRMarketData {
   changePct: number;
 }
 
+export interface IBKRScannerContract {
+  conid: number;
+  symbol: string;
+  description: string;
+}
+
 export interface IBKRHistoricalBar {
   t: number;
   o: number;
@@ -480,6 +486,118 @@ export class IBKRClient {
    * Search for a contract by ticker symbol.
    * Returns the conid (contract ID) needed for trading.
    */
+  /**
+   * Discover market candidates dynamically through the IBKR Market Scanner.
+   *
+   * No fixed symbol universe is used here.
+   * IBKR decides which contracts belong to the requested scan.
+   */
+  async runMarketScanner(params: {
+    instrument: string;
+    location: string;
+    type: string;
+    filter?: Array<{ code: string; value: string | number }>;
+  }): Promise<IBKRScannerContract[]> {
+    const response = await this.request<unknown>(
+      "/iserver/scanner/run",
+      "POST",
+      {
+        instrument: params.instrument,
+        location: params.location,
+        type: params.type,
+        filter: params.filter ?? [],
+      },
+    );
+
+    logger.info(
+      {
+        scannerRequest: {
+          instrument: params.instrument,
+          location: params.location,
+          type: params.type,
+          filter: params.filter ?? [],
+        },
+        responseType: Array.isArray(response)
+          ? "array"
+          : typeof response,
+        rawResponse: response,
+      },
+      "IBKR MARKET SCANNER RAW RESPONSE",
+    );
+
+    const rows = Array.isArray(response)
+      ? response
+      : (
+          response &&
+          typeof response === "object" &&
+          Array.isArray((response as { contracts?: unknown[] }).contracts)
+            ? (response as { contracts: unknown[] }).contracts
+            : []
+        );
+
+    const contracts: IBKRScannerContract[] = rows
+      .map((item: unknown): IBKRScannerContract | null => {
+        if (!item || typeof item !== "object") return null;
+
+        const row = item as Record<string, unknown>;
+
+        const rawConid =
+          row.conid ??
+          row.con_id ??
+          row.contractId ??
+          row.contract_id;
+
+        const rawSymbol =
+          row.symbol ??
+          row.ticker;
+
+        const conid = Number(rawConid);
+        const symbol =
+          typeof rawSymbol === "string"
+            ? rawSymbol.trim()
+            : "";
+
+        if (!Number.isFinite(conid) || conid <= 0 || !symbol) {
+          return null;
+        }
+
+        const rawDescription =
+          row.description ??
+          row.contractDesc ??
+          row.companyName ??
+          symbol;
+
+        return {
+          conid,
+          symbol,
+          description:
+            typeof rawDescription === "string"
+              ? rawDescription
+              : symbol,
+        };
+      })
+      .filter(
+        (item): item is IBKRScannerContract =>
+          item !== null,
+      );
+
+    logger.info(
+      {
+        instrument: params.instrument,
+        location: params.location,
+        type: params.type,
+        discovered: contracts.length,
+        symbols: contracts.slice(0, 20).map(c => ({
+          symbol: c.symbol,
+          conid: c.conid,
+        })),
+      },
+      "IBKR market scanner completed",
+    );
+
+    return contracts;
+  }
+
   async searchContract(symbol: string): Promise<{ conid: number; description: string } | null> {
     try {
       const data = await this.request<Array<{ conid: number; description: string; companyName: string }>>(

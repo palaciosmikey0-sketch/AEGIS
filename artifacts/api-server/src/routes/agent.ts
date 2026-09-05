@@ -11,14 +11,12 @@ import {
   GetAgentLogsResponse,
   SendCommandBody,
   SendCommandResponse,
-  GetAgentSignalsResponse,
   GetAgentLogsQueryParams,
 } from "@workspace/api-zod";
 import {
   getAgentState,
   addLog,
   getConfiguredMarketData,
-  generateSignal,
   generateSignalWithAI,
   startAgentLoop,
 } from "../lib/agent-engine";
@@ -247,10 +245,29 @@ router.post("/agent/command", async (req, res): Promise<void> => {
       actions.push("Consultando capital y poder de compra actuales de IBKR");
       const plan = await prepareAITradingPlan();
       actions.push(`Gestión de riesgo: $${plan.risk.capitalUsd.toFixed(2)} | SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}%`);
-      actions.push(`Estrategia IA: ${plan.decision.strategyName}`);
-      actions.push(`Veredicto: ${plan.decision.decision} | ${plan.decision.symbol} ${plan.decision.side} | probabilidad ${(plan.decision.probability * 100).toFixed(1)}%`);
+      const positions = plan.decision.positions;
+
+      actions.push(
+        `Veredicto IA: ${plan.decision.decision} | posiciones seleccionadas: ${positions.length}`,
+      );
+
+      for (const position of positions) {
+        actions.push(
+          `${position.symbol} ${position.side} | estrategia ${position.strategyName} | probabilidad ${position.probability.toFixed(1)}%`,
+        );
+      }
+
       actions.push(plan.decision.reasoning);
-      await addLog("signal", "command", `Plan autónomo solicitado: ${plan.decision.decision} ${plan.decision.symbol}`, plan.decision.symbol, { plan });
+
+      const symbols = positions.map(position => position.symbol);
+
+      await addLog(
+        "signal",
+        "command",
+        `Plan autónomo solicitado: ${plan.decision.decision} | ${symbols.join(", ") || "sin posiciones"}`,
+        positions.length === 1 ? positions[0].symbol : undefined,
+        { plan },
+      );
     }
     // START — iniciar, start, correr, activar
       else if (/iniciar|start|correr|activar|empezar/.test(lower)) {
@@ -370,26 +387,5 @@ router.post("/agent/command", async (req, res): Promise<void> => {
   }));
 });
 
-router.get("/agent/signals", async (req, res): Promise<void> => {
-  const symbols = ["AAPL", "MSFT", "NVDA", "TSLA", "SPY", "AMZN"];
-  const signals = await Promise.all(symbols.map(async (symbol) => {
-    const market = await getConfiguredMarketData(symbol);
-    const sig = await generateSignalWithAI(market.indicators, market.price, symbol, { changePct: market.changePct, volume: market.volume });
-    return {
-      id: uuidv4(),
-      symbol,
-      type: sig.type,
-      strength: sig.strength,
-      confidence: sig.confidence,
-      timestamp: new Date().toISOString(),
-      price: market.price,
-      indicators: market.indicators,
-      reason: sig.reason,
-      strategyId: null,
-    };
-  }));
-
-  res.json(GetAgentSignalsResponse.parse(signals));
-});
 
 export default router;

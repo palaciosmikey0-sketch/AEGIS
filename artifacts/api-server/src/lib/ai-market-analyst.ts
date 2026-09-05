@@ -322,46 +322,7 @@ export async function analyzeMarketWithAI(
       process.env.OPENAI_API_KEY;
 
     /*
-     * PRIORIDAD 1: GEMINI
-     *
-     * Gemini es nuestro proveedor principal mientras
-     * OpenAI no tenga créditos.
-     */
-    if (geminiKey) {
-      try {
-        const value =
-          await analyzeWithGemini(
-            symbol,
-            context,
-            geminiKey,
-          );
-
-        assessmentCache.set(symbol, {
-          expiresAt:
-            Date.now() + CACHE_TTL_MS,
-          value,
-        });
-
-        logger.info(
-          { symbol },
-          "AI market assessment completed with Gemini",
-        );
-
-        return value;
-      } catch (error) {
-        logger.warn(
-          { err: error, symbol },
-          "Gemini market assessment failed; trying OpenAI",
-        );
-      }
-    }
-
-    /*
-     * PRIORIDAD 2: OPENAI
-     *
-     * Si Gemini falla, intentamos OpenAI.
-     * Si OpenAI está sin créditos, no detenemos
-     * el sistema.
+     * PRIORIDAD 1: OPENAI
      */
     if (openAIKey) {
       try {
@@ -387,17 +348,115 @@ export async function analyzeMarketWithAI(
       } catch (error) {
         logger.warn(
           { err: error, symbol },
-          "OpenAI market assessment failed",
+          "OpenAI market assessment failed; trying Gemini",
         );
       }
     }
 
     /*
-     * Si ambos proveedores fallan, NO rompemos
-     * el ciclo del agente.
+     * PRIORIDAD 2: GEMINI
      */
+    if (geminiKey) {
+      try {
+        const value =
+          await analyzeWithGemini(
+            symbol,
+            context,
+            geminiKey,
+          );
+
+        assessmentCache.set(symbol, {
+          expiresAt: Date.now() + CACHE_TTL_MS,
+          value,
+        });
+
+        logger.info(
+          { symbol },
+          "AI market assessment completed with Gemini",
+        );
+
+        return value;
+      } catch (error) {
+        logger.warn(
+          { err: error, symbol },
+          "Gemini market assessment failed; trying Groq",
+        );
+      }
+    }
+
+    /*
+     * PRIORIDAD 3: GROQ
+     */
+    const groqKey = process.env.GROQ_API_KEY;
+
+    if (groqKey) {
+      try {
+        const response = await fetch(
+          "https://api.groq.com/openai/v1/chat/completions",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${groqKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+              messages: [
+                {
+                  role: "system",
+                  content: "Analiza los datos cuantitativos entregados y responde exclusivamente JSON válido.",
+                },
+                {
+                  role: "user",
+                  content: buildPrompt(symbol, context),
+                },
+              ],
+              temperature: 0.1,
+              response_format: { type: "json_object" },
+            }),
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
+
+        if (!response.ok) {
+          throw new Error(`Groq API ${response.status}: ${(await response.text()).slice(0, 500)}`);
+        }
+
+        const data = (await response.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+
+        const text = data.choices?.[0]?.message?.content?.trim();
+
+        if (!text) {
+          throw new Error("Groq no devolvió texto");
+        }
+
+        const value = parseAssessment(text);
+
+        assessmentCache.set(symbol, {
+          expiresAt: Date.now() + CACHE_TTL_MS,
+          value,
+        });
+
+        logger.info(
+          { symbol },
+          "AI market assessment completed with Groq",
+        );
+
+        return value;
+      } catch (error) {
+        logger.error(
+          { err: error, symbol },
+          "Groq market assessment failed",
+        );
+      }
+    }
+
+    console.error("NINGUNO DE LOS AGENTES TIENE CREDITOS DISPONIBLES");
+
     return neutralAssessment(
-      "Análisis IA no disponible temporalmente: Gemini y OpenAI fallaron",
+      "Ninguno de los agentes LLM tiene créditos disponibles",
     );
   })();
 
