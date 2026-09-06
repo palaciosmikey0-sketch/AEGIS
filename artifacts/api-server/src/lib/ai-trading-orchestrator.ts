@@ -2,7 +2,7 @@ import { db, ibkrConfigTable, riskSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient, type IBKRHistoricalBar } from "./ibkr-client";
 import { logger } from "./logger";
-
+import { addLog } from "./agent-engine";
 export const OPEN_COMMISSION_USD = 0.35;
 export const CLOSE_COMMISSION_USD = 0.35;
 export const ROUND_TRIP_COMMISSION_USD = OPEN_COMMISSION_USD + CLOSE_COMMISSION_USD;
@@ -22,6 +22,11 @@ export interface DynamicRiskPlan {
   reason: string;
 }
 
+export interface CMerdResult {
+  maxMarketsToInvest: number;
+  reasoning: string;
+}
+
 export interface QuantCandidate {
   symbol: string;
   price: number;
@@ -30,19 +35,10 @@ export interface QuantCandidate {
 
 export interface AITradeDecision {
   decision: "TRADE" | "NO_TRADE";
-  symbol: string;
-  side: "BUY" | "SELL" | "HOLD";
-  probability: number;
-  expectedReturnPct: number;
-  expectedNetProfitUsd: number;
-  stopLossPct: number;
-  takeProfitPct: number;
-  strategyName: string;
-  strategyDescription: string;
   reasoning: string;
   riskReasoning: string;
-  candidateEvaluations?: AICandidateEvaluation[];
-  positions?: AIPositionSelection[];
+  candidateEvaluations: AICandidateEvaluation[];
+  positions: AIPositionSelection[];
 }
 
 export interface AICandidateEvaluation {
@@ -280,7 +276,7 @@ async function groqResponse(input: unknown): Promise<string> {
   const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) throw new Error("Falta GROQ_API_KEY");
 
-  const model = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+  const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
   const response = await fetch(
     "https://api.groq.com/openai/v1/chat/completions",
@@ -408,7 +404,7 @@ async function aiResponse(input: unknown): Promise<string> {
       logger.info(
         {
           provider: "groq",
-          model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+          model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
         },
         "AI response completed",
       );
@@ -428,6 +424,544 @@ async function aiResponse(input: unknown): Promise<string> {
     "No hay proveedores de IA disponibles: OpenAI, Gemini y Groq",
   );
 }
+
+
+/**
+ * PASO 3 DEL FLUJO AEGIS:
+ *
+ * CMerd determina ÚNICAMENTE la cantidad máxima de mercados
+ * que pueden pasar posteriormente a la fase de inversión.
+ *
+ * NO selecciona empresas.
+ * NO analiza candidatos.
+ * NO genera positions[].
+ * NO genera BUY/SELL/HOLD.
+ * NO ejecuta órdenes.
+ */
+async function determineCMerd(
+  capital: number,
+  buyingPower: number,
+): Promise<CMerdResult> {
+
+  logger.info(
+    {
+      capital,
+      buyingPower,
+    },
+    "CMERD DEBUG: starting determination",
+  );
+
+  const prompt = [
+    "Eres el agente CMerd de AEGIS.",
+    "",
+    "TU ÚNICA RESPONSABILIDAD es determinar la CANTIDAD MÁXIMA",
+    "DE MERCADOS/EMPRESAS que pueden pasar posteriormente a la",
+    "fase de selección de inversión en este ciclo.",
+    "",
+    "NO debes seleccionar empresas.",
+    "NO debes analizar símbolos.",
+    "NO debes devolver BUY, SELL o HOLD.",
+    "NO debes crear positions[].",
+    "NO debes ejecutar órdenes.",
+    "",
+    "Debes usar exclusivamente la información financiera real",
+    "proporcionada para determinar tu capacidad máxima.",
+    "",
+    `CAPITAL REAL DISPONIBLE: ${capital}`,
+    `BUYING POWER REAL: ${buyingPower}`,
+    "",
+    "Devuelve un objeto JSON con esta estructura:",
+    '{',
+    '  "maxMarketsToInvest": number,',
+    '  "reasoning": string',
+    '}',
+    "",
+    "maxMarketsToInvest debe ser un número entero mayor o igual a 1.",
+    "No inventes capital.",
+  ].join("\n");
+
+  logger.info(
+    {
+      capital,
+      buyingPower,
+    },
+    "CMERD DEBUG: prompt prepared",
+  );
+
+  const raw = await aiResponse(prompt);
+
+  logger.info(
+    {
+      raw,
+      rawType: typeof raw,
+      rawLength: typeof raw === "string" ? raw.length : null,
+    },
+    "CMERD DEBUG: raw AI response received",
+  );
+
+  const rawText = String(raw ?? "").trim();
+
+  if (!rawText) {
+    throw new Error(
+      "CMerd recibió una respuesta vacía de la IA"
+    );
+  }
+
+  let cleaned = rawText;
+
+  cleaned = cleaned
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  let parsed: any;
+  let parsedJsonText = cleaned;
+
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+
+    if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+      logger.error(
+        {
+          raw: rawText,
+          cleaned,
+        },
+        "CMERD DEBUG: no JSON object found in AI response",
+      );
+
+      throw new Error(
+        "CMerd devolvió una respuesta que no contiene un objeto JSON válido"
+      );
+    }
+
+    parsedJsonText = cleaned.slice(
+      firstBrace,
+      lastBrace + 1,
+    );
+
+    try {
+      parsed = JSON.parse(parsedJsonText);
+    } catch (error) {
+      logger.error(
+        {
+          raw: rawText,
+          cleaned,
+          extractedJson: parsedJsonText,
+          error: error instanceof Error
+            ? error.message
+            : String(error),
+        },
+        "CMERD DEBUG: JSON parsing failed",
+      );
+
+      throw new Error(
+        "CMerd devolvió una respuesta que no es JSON válido"
+      );
+    }
+  }
+
+  logger.info(
+    {
+      parsed,
+      parsedJson: parsedJsonText,
+    },
+    "CMERD DEBUG: JSON parsed successfully",
+  );
+
+  const maxMarketsToInvest = Number(
+    parsed?.maxMarketsToInvest
+  );
+
+  if (
+    !Number.isInteger(maxMarketsToInvest) ||
+    maxMarketsToInvest < 1
+  ) {
+    logger.error(
+      {
+        parsed,
+        maxMarketsToInvest,
+      },
+      "CMERD DEBUG: invalid maxMarketsToInvest",
+    );
+
+    throw new Error(
+      "CMerd no devolvió una cantidad máxima de mercados válida"
+    );
+  }
+
+  const result = {
+    maxMarketsToInvest,
+    reasoning: String(
+      parsed?.reasoning ||
+      "Cantidad máxima de mercados determinada por el agente CMerd."
+    ),
+  };
+
+  logger.info(
+    {
+      capital,
+      buyingPower,
+      raw: rawText,
+      maxMarketsToInvest: result.maxMarketsToInvest,
+      reasoning: result.reasoning,
+    },
+    "CMERD DEBUG: final result",
+  );
+
+  return result;
+}
+
+function buildCompactCandidateSummary(
+  candidates: QuantCandidate[],
+) {
+  return candidates.map((candidate) => {
+    const bars = candidate.bars || [];
+
+    const closes = bars
+      .map((bar: any) => Number(bar.c))
+      .filter((value) => Number.isFinite(value));
+
+    const highs = bars
+      .map((bar: any) => Number(bar.h))
+      .filter((value) => Number.isFinite(value));
+
+    const lows = bars
+      .map((bar: any) => Number(bar.l))
+      .filter((value) => Number.isFinite(value));
+
+    const volumes = bars
+      .map((bar: any) => Number(bar.v))
+      .filter((value) => Number.isFinite(value));
+
+    const firstClose = closes[0] ?? candidate.price;
+    const lastClose = closes[closes.length - 1] ?? candidate.price;
+
+    const change = (period: number) => {
+      if (closes.length <= period) return null;
+
+      const previous = closes[closes.length - 1 - period];
+
+      if (!Number.isFinite(previous) || previous === 0) {
+        return null;
+      }
+
+      return Number(
+        (((lastClose - previous) / previous) * 100).toFixed(4),
+      );
+    };
+
+    const sma = (period: number) => {
+      if (closes.length < period) return null;
+
+      const values = closes.slice(-period);
+      const average =
+        values.reduce((sum, value) => sum + value, 0) /
+        values.length;
+
+      return Number(average.toFixed(4));
+    };
+
+    const maxHigh =
+      highs.length > 0 ? Math.max(...highs) : candidate.price;
+
+    const minLow =
+      lows.length > 0 ? Math.min(...lows) : candidate.price;
+
+    const averageVolume =
+      volumes.length > 0
+        ? volumes.reduce((sum, value) => sum + value, 0) /
+          volumes.length
+        : null;
+
+    const recentBars = bars.slice(-20).map((bar: any) => ({
+      t: bar.t,
+      o: bar.o,
+      h: bar.h,
+      l: bar.l,
+      c: bar.c,
+      v: bar.v,
+    }));
+
+    return {
+      symbol: candidate.symbol,
+      currentPrice: Number(candidate.price),
+      historyDays: bars.length,
+
+      performance: {
+        change5dPct: change(5),
+        change20dPct: change(20),
+        change60dPct: change(60),
+        change120dPct: change(120),
+        change252dPct:
+          firstClose !== 0
+            ? Number(
+                (((lastClose - firstClose) / firstClose) * 100)
+                  .toFixed(4),
+              )
+            : null,
+      },
+
+      trend: {
+        sma20: sma(20),
+        sma50: sma(50),
+        sma100: sma(100),
+        sma200: sma(200),
+      },
+
+      range: {
+        yearlyHigh: Number(maxHigh.toFixed(4)),
+        yearlyLow: Number(minLow.toFixed(4)),
+        positionInYearRangePct:
+          maxHigh !== minLow
+            ? Number(
+                (
+                  ((lastClose - minLow) /
+                    (maxHigh - minLow)) *
+                  100
+                ).toFixed(4),
+              )
+            : null,
+      },
+
+      volume: {
+        averageVolume:
+          averageVolume !== null
+            ? Number(averageVolume.toFixed(2))
+            : null,
+        recentVolume:
+          volumes.length > 0
+            ? Number(volumes[volumes.length - 1].toFixed(2))
+            : null,
+      },
+
+      recentBars,
+    };
+  });
+}
+
+
+/*
+ * ============================================================
+ * AI MARKET SELECTION AGENT
+ * ============================================================
+ *
+ * RESPONSABILIDAD:
+ *
+ * 1. Recibir TODOS los candidatos reales descubiertos por IBKR.
+ * 2. Compararlos entre sí utilizando sus históricos.
+ * 3. Rankearlos según su calidad como oportunidad potencial.
+ * 4. Seleccionar COMO MÁXIMO la cantidad determinada por CMerd.
+ *
+ * NO:
+ * - ejecuta órdenes;
+ * - decide la operación final;
+ * - crea positions[];
+ * - inventa símbolos;
+ * - inventa precios.
+ *
+ * La decisión final TRADE / NO_TRADE pertenece posteriormente
+ * al agente final de trading.
+ * ============================================================
+ */
+async function selectBestMarkets(
+  candidates: QuantCandidate[],
+  maxMarketsToInvest: number,
+  risk: DynamicRiskPlan,
+): Promise<QuantCandidate[]> {
+
+  if (!candidates.length) {
+    return [];
+  }
+
+  const maximum = Math.max(
+    1,
+    Math.min(
+      Math.floor(Number(maxMarketsToInvest) || 1),
+      candidates.length,
+    ),
+  );
+
+  const compactCandidates =
+    buildCompactCandidateSummary(candidates);
+
+  const prompt = [
+    "============================================================",
+    "AGENTE IA AUTÓNOMO DE SELECCIÓN Y RANKING DE MERCADOS",
+    "============================================================",
+    "",
+    "Tu responsabilidad es estudiar TODOS los candidatos reales",
+    "obtenidos desde IBKR, compararlos entre sí y rankearlos.",
+    "",
+    "CMerd ya determinó la cantidad máxima de mercados que pueden",
+    "pasar posteriormente a la fase de inversión.",
+    "",
+    "MAXIMUM MARKETS TO SELECT:",
+    String(maximum),
+    "",
+    "PROCESO OBLIGATORIO:",
+    "1. Estudia TODOS los candidatos recibidos.",
+    "2. Compara cada candidato contra los demás.",
+    "3. Analiza tendencia, momentum, volatilidad, comportamiento",
+    "   histórico, volumen y contexto estadístico disponible.",
+    "4. Rankea las mejores oportunidades potenciales.",
+    "5. Selecciona COMO MÁXIMO los mejores X mercados.",
+    "",
+    "IMPORTANTE:",
+    "",
+    "Esta NO es la decisión final de trading.",
+    "",
+    "NO debes:",
+    "- ejecutar órdenes;",
+    "- crear positions[];",
+    "- decidir la operación final TRADE / NO_TRADE;",
+    "- inventar símbolos;",
+    "- inventar precios;",
+    "- seleccionar candidatos que no estén en la lista recibida;",
+    "- seleccionar más de X mercados.",
+    "",
+    "Tu trabajo termina después de devolver los mejores mercados",
+    "que pasarán a:",
+    "",
+    "HISTÓRICO COMPLETO → SELECCIÓN → NOTICIAS → IA FINAL → IBKR",
+    "",
+    "CAPITAL Y RIESGO REAL:",
+    JSON.stringify(risk),
+    "",
+    "TODOS LOS CANDIDATOS REALES OBTENIDOS DE IBKR:",
+    JSON.stringify(compactCandidates),
+    "",
+    "============================================================",
+    "SALIDA OBLIGATORIA",
+    "============================================================",
+    "",
+    "Devuelve EXCLUSIVAMENTE JSON válido.",
+    "",
+    "Estructura:",
+    "{",
+    '  "selectedSymbols": ["SYMBOL1", "SYMBOL2"],',
+    '  "reasoning": "explicación del ranking y selección"',
+    "}",
+    "",
+    "selectedSymbols debe contener:",
+    "- solamente símbolos presentes en los candidatos recibidos;",
+    "- símbolos únicos;",
+    `- como máximo ${maximum} símbolos.`,
+    "",
+    "El orden debe representar el ranking:",
+    "primer símbolo = mejor candidato.",
+  ].join("\n");
+
+  logger.info(
+    {
+      analyzedCandidates: candidates.length,
+      maxMarketsToInvest: maximum,
+      symbols: candidates.map(c => c.symbol),
+    },
+    "AI market selection agent starting ranking",
+  );
+
+  const raw = await aiResponse(prompt);
+
+  const rawText = String(raw ?? "").trim();
+
+  if (!rawText) {
+    throw new Error(
+      "El agente de selección de mercados devolvió una respuesta vacía",
+    );
+  }
+
+  const cleaned = rawText
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  let parsed: any;
+
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error(
+      `El agente de selección devolvió JSON inválido: ${rawText.slice(0, 500)}`,
+    );
+  }
+
+  const validCandidatesBySymbol = new Map(
+    candidates.map(candidate => [
+      candidate.symbol.toUpperCase(),
+      candidate,
+    ]),
+  );
+
+  const requestedSymbols = Array.isArray(parsed?.selectedSymbols)
+    ? parsed.selectedSymbols
+    : [];
+
+  const selected: QuantCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const rawSymbol of requestedSymbols) {
+    const symbol = String(rawSymbol || "")
+      .trim()
+      .toUpperCase();
+
+    if (!symbol || seen.has(symbol)) {
+      continue;
+    }
+
+    const candidate =
+      validCandidatesBySymbol.get(symbol);
+
+    if (!candidate) {
+      logger.warn(
+        {
+          symbol,
+        },
+        "AI market selector returned unknown symbol; ignored",
+      );
+      continue;
+    }
+
+    seen.add(symbol);
+    selected.push(candidate);
+
+    if (selected.length >= maximum) {
+      break;
+    }
+  }
+
+  logger.info(
+    {
+      analyzedCandidates: candidates.length,
+      maxMarketsToInvest: maximum,
+      selectedMarkets: selected.length,
+      selectedSymbols: selected.map(c => c.symbol),
+      reasoning: String(parsed?.reasoning || ""),
+    },
+    "AI market selection completed",
+  );
+
+  await addLog(
+    "info",
+    "agent",
+    `SELECCIÓN DE MERCADOS → analizados=${candidates.length} | CMerd máximo=${maximum} | seleccionados=${selected.length} | símbolos=${selected.map(c => c.symbol).join(", ") || "ninguno"}`,
+    undefined,
+    {
+      analyzedCandidates: candidates.length,
+      maxMarketsToInvest: maximum,
+      selectedMarkets: selected.length,
+      selectedSymbols: selected.map(c => c.symbol),
+      reasoning: String(parsed?.reasoning || ""),
+    },
+  );
+
+  return selected;
+}
+
 
 async function researchNews(
   candidates: QuantCandidate[],
@@ -479,7 +1013,11 @@ async function decideTrade(
   candidates: QuantCandidate[],
   risk: DynamicRiskPlan,
   researchSummary: string,
+  maxMarketsToInvest: number,
 ): Promise<AITradeDecision> {
+  const compactCandidates =
+    buildCompactCandidateSummary(candidates);
+
   const prompt = [
     "============================================================",
     "AGENTE IA AUTÓNOMO DE DECISIÓN DE TRADING",
@@ -507,6 +1045,12 @@ async function decideTrade(
     "- poder de compra real",
     "- comisiones",
     "",
+    "MAXIMUM MARKETS ALLOWED:",
+    String(maxMarketsToInvest),
+    "",
+    "CMerd ya determinó la capacidad máxima de mercados.",
+    "NO puedes seleccionar más de maxMarketsToInvest elementos en positions[].",
+    "",
     "CAPITAL REAL:",
     JSON.stringify(risk),
     "",
@@ -514,7 +1058,7 @@ async function decideTrade(
     researchSummary,
     "",
     "CANDIDATOS REALES OBTENIDOS DE IBKR:",
-    JSON.stringify(candidates),
+    JSON.stringify(compactCandidates),
     "",
     "============================================================",
     "REGLAS DEL AGENTE",
@@ -523,29 +1067,23 @@ async function decideTrade(
     "Debes crear conceptualmente:",
     "positions = []",
     "",
-    "SELECCION AUTONOMA DE PROBABILIDAD:",
+    "SELECCION POR PROBABILIDAD:",
     "",
+    "Analiza TODOS los candidatos utilizando toda la información disponible",
+    "antes de asignar la probability de cada oportunidad.",
     "",
-    "La probabilidad mínima aceptable de una oportunidad es 55%.",
+    "La probability pertenece exclusivamente al análisis del agente IA.",
+    "No debe ser inventada ni calculada artificialmente por TypeScript.",
+    "",
+    "Una operación ejecutable debe tener una probability mínima de 55%.",
     "Nunca selecciones ni ejecutes una oportunidad inferior a 55%.",
     "",
-    "Dentro de ese límite, determina AUTONOMAMENTE el nivel de",
-    "probabilidad que debe exigirse en este ciclo.",
+    "No utilices filtros escalonados artificiales como 70% -> 60% -> 55%.",
+    "Después de evaluar todos los mercados, asigna la probability real",
+    "según tu análisis completo.",
     "",
-    "Puedes exigir una probabilidad alta cuando las condiciones sean",
-    "favorables y solamente seleccionar las oportunidades de mayor",
-    "convicción.",
-    "",
-    "Puedes aceptar oportunidades desde 55% cuando el análisis conjunto",
-    "de expectativa matemática, riesgo, capital disponible, volatilidad,",
-    "noticias y condiciones del mercado justifique hacerlo.",
-    "",
-    "El umbral utilizado NO debe ser estático ni predeterminado.",
-    "Debe ser una decisión del agente IA para este ciclo concreto.",
-    "",
-    "NO reduzcas artificialmente la probability de ningún candidato.",
-    "NO aumentes artificialmente la probability de ningún candidato.",
-    "NO selecciones una oportunidad solamente para llenar capacidad.",
+    "Selecciona únicamente las mejores oportunidades disponibles.",
+    "No selecciones una oportunidad solamente para llenar capacidad.",
     "Si las condiciones no justifican una operación, devuelve NO_TRADE.",
     "NO inventes candidatos.",
     "NO inventes precios.",
@@ -627,7 +1165,6 @@ async function decideTrade(
     "============================================================",
     JSON.stringify({
       risk,
-      candidates,
       webResearch: researchSummary,
     }),
   ].join("\n");
@@ -644,16 +1181,6 @@ async function decideTrade(
 
     return {
       decision: "NO_TRADE",
-      symbol: "",
-      side: "HOLD",
-      probability: 0,
-      expectedReturnPct: 0,
-      expectedNetProfitUsd: 0,
-      stopLossPct: Number(risk.stopLossPct),
-      takeProfitPct: Number(risk.takeProfitPct),
-      strategyName: "SAFE_NO_TRADE",
-      strategyDescription:
-        "Los agentes IA no pudieron producir una decisión válida.",
       reasoning:
         "No se inventa ninguna operación cuando los proveedores de IA no están disponibles.",
       riskReasoning:
@@ -681,16 +1208,6 @@ async function decideTrade(
 
     return {
       decision: "NO_TRADE",
-      symbol: "",
-      side: "HOLD",
-      probability: 0,
-      expectedReturnPct: 0,
-      expectedNetProfitUsd: 0,
-      stopLossPct: Number(risk.stopLossPct),
-      takeProfitPct: Number(risk.takeProfitPct),
-      strategyName: "INVALID_AI_RESPONSE",
-      strategyDescription:
-        "La respuesta del agente IA no pudo interpretarse como JSON válido.",
       reasoning:
         "La respuesta IA no es estructuralmente válida.",
       riskReasoning:
@@ -715,19 +1232,26 @@ async function decideTrade(
    * Solamente elimina respuestas IA imposibles de ejecutar.
    */
 
+  logger.info(
+    {
+      aiPositionsCount: aiPositions.length,
+      aiPositions,
+    },
+    "AI positions received before validation",
+  );
+
   const positions = aiPositions
     .map((position: any) => {
-      if (!position || typeof position !== "object") return null;
+      if (!position || typeof position !== "object") {
+        logger.warn(
+          { position },
+          "AI position rejected: invalid object",
+        );
+        return null;
+      }
 
       const rawProbability = Number(position.probability);
 
-      /*
-       * La IA puede devolver probability como:
-       *   0.70 -> 70%
-       *   70   -> 70%
-       *
-       * Internamente utilizamos porcentaje 0-100.
-       */
       const probability =
         Number.isFinite(rawProbability) &&
         rawProbability > 0 &&
@@ -741,7 +1265,9 @@ async function decideTrade(
       };
     })
     .filter((position: any) => {
-      if (!position || typeof position !== "object") return false;
+      if (!position || typeof position !== "object") {
+        return false;
+      }
 
       const symbol = String(position.symbol || "").trim();
       const side = String(position.side || "").toUpperCase();
@@ -751,93 +1277,105 @@ async function decideTrade(
       const allocationUsd = Number(position.capitalAllocationUsd);
       const leverage = Number(position.leverageRatio);
       const expectedNetProfit = Number(position.expectedNetProfitUsd);
-
       const stopLossPct = Number(position.stopLossPct);
       const takeProfitPct = Number(position.takeProfitPct);
 
-      if (!symbol) return false;
-
-      if (side !== "BUY" && side !== "SELL") return false;
-
-      /*
-       * 55% es el límite inferior absoluto de seguridad.
-       *
-       * NO significa que la IA deba buscar exactamente 55%.
-       * La IA decide dinámicamente qué nivel de convicción exige
-       * en cada ciclo.
-       */
-      if (!Number.isFinite(probability) || probability < 55) return false;
-
-      if (!Number.isFinite(allocationPct) || allocationPct <= 0) {
-        return false;
-      }
-
-      if (!Number.isFinite(allocationUsd) || allocationUsd <= 0) {
-        return false;
-      }
-
-      if (!Number.isFinite(leverage) || leverage < 1) {
-        return false;
-      }
-
-      if (leverage > Number(risk.maxLeverageRatio)) {
+      const reject = (reason: string) => {
         logger.warn(
           {
             symbol,
+            reason,
+            position,
+            probability,
+            allocationPct,
+            allocationUsd,
             leverage,
-            maxLeverageRatio: risk.maxLeverageRatio,
+            expectedNetProfit,
+            stopLossPct,
+            takeProfitPct,
           },
-          "AI position rejected: leverage exceeds configured maximum",
+          "AI position rejected during validation",
         );
         return false;
+      };
+
+      if (!symbol) return reject("missing_symbol");
+
+      if (side !== "BUY" && side !== "SELL") {
+        return reject("invalid_side");
+      }
+
+      if (!Number.isFinite(probability) || probability < 55) {
+        return reject("probability_below_55_or_invalid");
+      }
+
+      if (!Number.isFinite(allocationPct) || allocationPct <= 0) {
+        return reject("invalid_capitalAllocationPct");
+      }
+
+      if (!Number.isFinite(allocationUsd) || allocationUsd <= 0) {
+        return reject("invalid_capitalAllocationUsd");
+      }
+
+      if (!Number.isFinite(leverage) || leverage < 1) {
+        return reject("invalid_leverageRatio");
+      }
+
+      if (leverage > Number(risk.maxLeverageRatio)) {
+        return reject("leverage_exceeds_maximum");
       }
 
       if (
         !Number.isFinite(expectedNetProfit) ||
         expectedNetProfit <= 0
       ) {
-        return false;
+        return reject("invalid_or_nonpositive_expectedNetProfitUsd");
       }
 
-      /*
-       * Toda posición ejecutable DEBE traer protección explícita.
-       */
       if (!Number.isFinite(stopLossPct) || stopLossPct <= 0) {
-        return false;
+        return reject("invalid_stopLossPct");
       }
 
       if (!Number.isFinite(takeProfitPct) || takeProfitPct <= 0) {
-        return false;
+        return reject("invalid_takeProfitPct");
       }
 
       if (takeProfitPct <= stopLossPct) {
-        return false;
+        return reject("takeProfit_not_greater_than_stopLoss");
       }
 
-      if (allocationPct > 100) return false;
+      if (allocationPct > 100) {
+        return reject("capitalAllocationPct_above_100");
+      }
 
       if (allocationUsd > Number(risk.buyingPowerUsd)) {
-        return false;
+        return reject("capitalAllocationUsd_exceeds_buyingPower");
       }
 
       return true;
     });
 
+  logger.info(
+    {
+      receivedCount: aiPositions.length,
+      validCount: positions.length,
+      positions,
+    },
+    "AI positions validation completed",
+  );
 
-  if (String(parsed.decision || "").toUpperCase() !== "TRADE" ||
-      positions.length === 0) {
+
+  /*
+   * La decisión efectiva de ejecución se determina por las posiciones
+   * válidas que sobrevivieron las validaciones estructurales.
+   *
+   * parsed.decision se conserva como información producida por la IA,
+   * pero no puede destruir positions[] válidas por una inconsistencia
+   * entre el campo decision y el contenido de positions.
+   */
+  if (positions.length === 0) {
     return {
       decision: "NO_TRADE",
-      symbol: "",
-      side: "HOLD",
-      probability: 0,
-      expectedReturnPct: 0,
-      expectedNetProfitUsd: 0,
-      stopLossPct: Number(risk.stopLossPct),
-      takeProfitPct: Number(risk.takeProfitPct),
-      strategyName: "NO_VALID_AI_POSITIONS",
-      strategyDescription:
-        "El agente IA no produjo posiciones válidas para ejecución.",
       reasoning:
         "La decisión IA no contiene posiciones operables que superen las validaciones de seguridad.",
       riskReasoning:
@@ -856,25 +1394,66 @@ async function decideTrade(
    * - TP debe existir y ser positivo.
    * - TP debe ser superior al SL.
    */
-  const normalizedPositions = positions.map((position: any) => ({
-    ...position,
-    probability: Number(position.probability),
-    stopLossPct: Number(position.stopLossPct),
-    takeProfitPct: Number(position.takeProfitPct),
-  }));
 
-  const primary = normalizedPositions[0];
+  /*
+   * CMerd es el límite máximo determinado ANTES de la selección.
+   *
+   * La IA decide dinámicamente cuáles son las oportunidades,
+   * pero no puede superar la capacidad máxima establecida por CMerd.
+   */
+  if (positions.length > maxMarketsToInvest) {
+    logger.warn(
+      {
+        positionsCount: positions.length,
+        maxMarketsToInvest,
+      },
+      "AI positions rejected: positions exceeds CMerd maximum",
+    );
 
-  const selectedEvaluation = evaluations.find(
-    (evaluation: any) =>
-      String(evaluation?.symbol || "").toUpperCase() ===
-      String(primary.symbol || "").toUpperCase(),
-  );
+    return {
+      decision: "NO_TRADE",
+      reasoning:
+        "positions[] supera la cantidad máxima de mercados determinada antes del análisis.",
+      riskReasoning:
+        "La operación fue detenida porque se excedió la capacidad máxima CMerd.",
+      candidateEvaluations: evaluations,
+      positions: [],
+    };
+  }
+
+  /*
+   * La IA analiza y asigna la probability de cada candidato.
+   * El backend no inventa probabilidades: únicamente ordena los
+   * resultados válidos de mayor a menor para priorizar objetivamente
+   * las mejores oportunidades según el análisis de la IA.
+   */
+  const normalizedPositions: AIPositionSelection[] = positions
+    .map((position: any): AIPositionSelection => ({
+      ...position,
+      symbol: String(position.symbol),
+      side: String(position.side).toUpperCase() as "BUY" | "SELL",
+      probability: Number(position.probability),
+      capitalAllocationPct: Number(position.capitalAllocationPct),
+      capitalAllocationUsd: Number(position.capitalAllocationUsd),
+      leverageRatio: Number(position.leverageRatio),
+      expectedReturnPct: Number(position.expectedReturnPct || 0),
+      expectedNetProfitUsd: Number(position.expectedNetProfitUsd),
+      stopLossPct: Number(position.stopLossPct),
+      takeProfitPct: Number(position.takeProfitPct),
+      strategyName: String(position.strategyName || "AI_AUTONOMOUS"),
+      strategyDescription: String(position.strategyDescription || ""),
+      reasoning: String(position.reasoning || ""),
+      riskReasoning: String(position.riskReasoning || ""),
+    }))
+    .sort(
+      (a: AIPositionSelection, b: AIPositionSelection) =>
+        b.probability - a.probability,
+    );
 
   logger.info(
     {
-      positionsCount: positions.length,
-      positions: positions.map((position: any) => ({
+      positionsCount: normalizedPositions.length,
+      positions: normalizedPositions.map(position => ({
         symbol: position.symbol,
         side: position.side,
         probability: position.probability,
@@ -890,30 +1469,10 @@ async function decideTrade(
 
   return {
     decision: "TRADE",
-    symbol: String(primary.symbol),
-    side: String(primary.side).toUpperCase() as "BUY" | "SELL",
-    probability: Number(primary.probability),
-    expectedReturnPct: Number(primary.expectedReturnPct || 0),
-    expectedNetProfitUsd: Number(primary.expectedNetProfitUsd || 0),
-    stopLossPct: Number(primary.stopLossPct ?? risk.stopLossPct),
-    takeProfitPct: Number(primary.takeProfitPct ?? risk.takeProfitPct),
-    strategyName: String(primary.strategyName || "AI_AUTONOMOUS"),
-    strategyDescription:
-      String(
-        primary.strategyDescription ||
-        selectedEvaluation?.strategyDescription ||
-        "Estrategia seleccionada autónomamente por el agente IA.",
-      ),
-    reasoning: String(
-      primary.reasoning ||
-      selectedEvaluation?.reasoning ||
-      "Decisión generada por el agente IA.",
-    ),
-    riskReasoning: String(
-      primary.riskReasoning ||
-      selectedEvaluation?.riskReasoning ||
-      "Evaluación de riesgo realizada por el agente IA.",
-    ),
+    reasoning:
+      "El agente IA seleccionó una o más posiciones válidas para ejecución.",
+    riskReasoning:
+      "Las posiciones seleccionadas sobrevivieron las validaciones estructurales y financieras.",
     candidateEvaluations: evaluations,
     positions: normalizedPositions,
   };
@@ -1033,6 +1592,35 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
       ? configuredMaxLeverage
       : 1;
 
+  const cmerd = await determineCMerd(
+    capital,
+    effectiveBuyingPower,
+  );
+
+  logger.info(
+    {
+      capital,
+      buyingPower: effectiveBuyingPower,
+      maxMarketsToInvest: cmerd.maxMarketsToInvest,
+      reasoning: cmerd.reasoning,
+    },
+    "CMerd maximum investment markets determined",
+  );
+
+  await addLog(
+    "info",
+    "agent",
+    `CMERD RESULTADO REAL → capital=${capital} | buyingPower=${effectiveBuyingPower} | maxMarketsToInvest=${cmerd.maxMarketsToInvest}`,
+    undefined,
+    {
+      source: "CMerd",
+      capital,
+      buyingPower: effectiveBuyingPower,
+      maxMarketsToInvest: cmerd.maxMarketsToInvest,
+      reasoning: cmerd.reasoning,
+    },
+  );
+
   const risk = buildDynamicRiskPlan(
     capital,
     effectiveBuyingPower,
@@ -1055,12 +1643,100 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   // histórico. No hacemos searchContract() nuevamente.
   // ============================================================
 
-  const scannedContracts = await client.runMarketScanner({
-    instrument: "STK",
-    location: "STK.US.MAJOR",
-    type: "MOST_ACTIVE",
-    filter: [],
-  });
+
+  // ============================================================
+  // AEGIS — UNIVERSO DE MERCADOS
+  // ============================================================
+  // El universo de análisis ya no se descubre mediante IBKR.
+  // IBKR se conserva exclusivamente para:
+  //   - autenticación/cuenta
+  //   - capital real
+  //   - buying power
+  //   - ejecución posterior en agent-engine
+  //
+  // AEGIS es ahora la fuente de verdad del universo.
+  // ============================================================
+
+  const aegisBridgeUrl = String(
+    process.env.AEGIS_BRIDGE_URL ||
+    "https://fraction-graduate-brewing.ngrok-free.dev",
+  ).replace(/\/$/, "");
+
+  type AegisCompaniesResponse = {
+    success?: boolean;
+    companies?: unknown[];
+    data?: unknown[];
+  };
+
+  const aegisResponse = await fetch(
+    `${aegisBridgeUrl}/api/companies`,
+    {
+      headers: {
+        Accept: "application/json",
+      },
+    },
+  );
+
+  if (!aegisResponse.ok) {
+    throw new Error(
+      `AEGIS Bridge ${aegisResponse.status}: ${(
+        await aegisResponse.text()
+      ).slice(0, 500)}`,
+    );
+  }
+
+  const aegisData =
+    await aegisResponse.json() as AegisCompaniesResponse;
+
+  const rawCompanies =
+    Array.isArray(aegisData.companies)
+      ? aegisData.companies
+      : Array.isArray(aegisData.data)
+        ? aegisData.data
+        : [];
+
+  const aegisUniverse = rawCompanies
+    .map(company => {
+      if (typeof company === "string") {
+        return company.trim().toUpperCase();
+      }
+
+      if (company && typeof company === "object") {
+        const value = company as Record<string, unknown>;
+        return String(
+          value.symbol ||
+          value.ticker ||
+          "",
+        ).trim().toUpperCase();
+      }
+
+      return "";
+    })
+    .filter(Boolean);
+
+  if (!aegisUniverse.length) {
+    throw new Error(
+      "AEGIS no devolvió ningún mercado válido para análisis.",
+    );
+  }
+
+    await addLog(
+      "info",
+      "agent",
+      `AEGIS universe loaded: ${aegisUniverse.length} markets`,
+    undefined,
+    {
+      source: "AEGIS",
+      universeSize: aegisUniverse.length,
+    },
+  );
+
+  // A partir de aquí el análisis trabaja únicamente con símbolos
+  // proporcionados por AEGIS.
+  const scannedContracts = aegisUniverse.map(symbol => ({
+    symbol,
+  }));
+
 
   logger.info(
     {
@@ -1069,7 +1745,6 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
       discovered: scannedContracts.length,
       symbols: scannedContracts.slice(0, 20).map((item) => ({
         symbol: item.symbol,
-        conid: item.conid,
       })),
     },
     "IBKR dynamic market scanner completed",
@@ -1082,18 +1757,118 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   // Limit concurrent historical-data requests to avoid overwhelming
   // IBKR Client Portal and triggering transient 500/503 responses.
   const results: Array<QuantCandidate | null> = [];
-  const historyConcurrency = 3;
 
-  for (let i = 0; i < scannedContracts.length; i += historyConcurrency) {
-    const batch = scannedContracts.slice(i, i + historyConcurrency);
+  // Analizar todos los contratos devueltos por el scanner.
+  const contractsToAnalyze = scannedContracts;
+
+  // Máximo 2 solicitudes históricas simultáneas.
+  const historyConcurrency = 2;
+
+  // Pausa entre lotes para reducir 429/503 de IBKR Client Portal.
+  const historyBatchDelayMs = 750;
+
+  for (let i = 0; i < contractsToAnalyze.length; i += historyConcurrency) {
+    const batch = contractsToAnalyze.slice(i, i + historyConcurrency);
 
     const batchResults = await Promise.all(
       batch.map(async (contract) => {
         try {
-          const bars = await client.getHistoricalData(
-            contract.conid,
-            "1y",
-            "1d",
+          // const bars = await client.getHistoricalData(
+          //   contract.conid,
+          //   "1y",
+          //   "1d",
+          // );
+
+          const bridgeUrl = String(
+            process.env.AEGIS_BRIDGE_URL || "",
+          ).replace(/\/+$/, "");
+
+          if (!bridgeUrl) {
+            throw new Error(
+              "Falta configurar AEGIS_BRIDGE_URL para conectar con AEGIS Bridge",
+            );
+          }
+
+          const symbol = String(contract.symbol || "").toUpperCase();
+
+          const syncResponse = await fetch(
+            `${bridgeUrl}/api/companies/${encodeURIComponent(symbol)}/sync-history`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                bar: "1d",
+              }),
+              signal: AbortSignal.timeout(60_000),
+            },
+          );
+
+          if (!syncResponse.ok) {
+            throw new Error(
+              `AEGIS Bridge no pudo sincronizar ${symbol}: ` +
+              `${syncResponse.status} ${(await syncResponse.text()).slice(0, 500)}`,
+            );
+          }
+
+          const syncData = await syncResponse.json() as {
+            success?: boolean;
+            result?: {
+              firstSync?: boolean;
+            };
+            error?: string;
+          };
+
+          if (!syncData.success) {
+            throw new Error(
+              `AEGIS Bridge informó error sincronizando ${symbol}: ` +
+              `${syncData.error || "error desconocido"}`,
+            );
+          }
+
+          const historyResponse = await fetch(
+            `${bridgeUrl}/api/companies/${encodeURIComponent(symbol)}/history?bar=1d`,
+            {
+              method: "GET",
+              signal: AbortSignal.timeout(60_000),
+            },
+          );
+
+          if (!historyResponse.ok) {
+            throw new Error(
+              `AEGIS Bridge no pudo leer el histórico de ${symbol}: ` +
+              `${historyResponse.status} ${(await historyResponse.text()).slice(0, 500)}`,
+            );
+          }
+
+          const historyData = await historyResponse.json() as {
+            success?: boolean;
+            exists?: boolean;
+            history?: IBKRHistoricalBar[];
+            error?: string;
+          };
+
+          if (
+            !historyData.success ||
+            !historyData.exists ||
+            !Array.isArray(historyData.history)
+          ) {
+            throw new Error(
+              `No existe histórico válido para ${symbol}: ` +
+              `${historyData.error || "respuesta inválida del Bridge"}`,
+            );
+          }
+
+          const bars = historyData.history;
+
+          logger.info(
+            {
+              symbol,
+              firstSync: syncData.result?.firstSync ?? false,
+              bars: bars.length,
+            },
+            "AEGIS Bridge historical data loaded",
           );
 
           if (bars.length < 120) return null;
@@ -1104,7 +1879,6 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
             {
               err: error,
               symbol: contract.symbol,
-              conid: contract.conid,
             },
             "AI initialization skipped scanned symbol",
           );
@@ -1114,6 +1888,13 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
     );
 
     results.push(...batchResults);
+
+    // Esperar antes del siguiente lote para no bombardear IBKR.
+    if (i + historyConcurrency < contractsToAnalyze.length) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, historyBatchDelayMs),
+      );
+    }
   }
 
   const candidates: QuantCandidate[] =
@@ -1137,8 +1918,9 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   // - qué riesgo asumir;
   // - qué oportunidades descartar.
   //
-  // 55% es solamente el límite inferior absoluto de seguridad.
-  // TypeScript NO decide el umbral dinámico de probability de la IA.
+  // La IA recibe en sus instrucciones el criterio mínimo de probabilidad
+  // y decide autónomamente qué nivel de convicción exigir en cada ciclo.
+  // TypeScript no selecciona ni impone un umbral estratégico adicional.
   // ============================================================
 
   // ============================================================
@@ -1160,21 +1942,59 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
 // TypeScript solamente obtiene y transporta los datos reales.
 // ============================================================
 
-const top = candidates;
+// ============================================================
+// SELECCIÓN Y RANKING DE MERCADOS
+// ============================================================
+//
+// CMerd ya determinó CUÁNTOS mercados pueden pasar a inversión.
+//
+// El scanner descubre el universo.
+// El histórico analiza TODOS los candidatos.
+// La IA selectora compara y rankea TODOS.
+// Solamente los mejores X pasan a noticias y decisión final.
+// ============================================================
+
+const selectedMarkets = await selectBestMarkets(
+  candidates,
+  cmerd.maxMarketsToInvest,
+  risk,
+);
+
+if (!selectedMarkets.length) {
+  logger.info(
+    {
+      analyzedCandidates: candidates.length,
+      maxMarketsToInvest: cmerd.maxMarketsToInvest,
+    },
+    "AI market selection produced no eligible markets",
+  );
+
+  throw new Error(
+    "La IA no seleccionó ningún mercado elegible para continuar el análisis",
+  );
+}
 
 logger.info(
   {
-    candidates: top.map(candidate => ({
+    analyzedCandidates: candidates.length,
+    maxMarketsToInvest: cmerd.maxMarketsToInvest,
+    selectedMarkets: selectedMarkets.length,
+    candidates: selectedMarkets.map(candidate => ({
       symbol: candidate.symbol,
       price: candidate.price,
     })),
   },
-  "AI candidates sent to autonomous strategy agent",
+  "CMERD market selection completed; only selected markets continue",
 );
 
-// All top candidates are available to the AI.
-// Final hard safety gates are applied after the AI decision.
-const aiCandidates = top;
+// A partir de este punto:
+//
+// NOTICIAS → solamente mercados seleccionados.
+// IA FINAL → solamente mercados seleccionados.
+// positions[] → solamente mercados seleccionados.
+
+const top = selectedMarkets;
+const aiCandidates = selectedMarkets;
 
 let researchSummary: string;
   let decision: AITradeDecision;
@@ -1184,7 +2004,12 @@ let researchSummary: string;
     // This prevents unnecessary AI/API usage when the quantitative model
     // has already rejected the entire universe.
     researchSummary = await researchNews(aiCandidates);
-    decision = await decideTrade(aiCandidates, risk, researchSummary);
+    decision = await decideTrade(
+      aiCandidates,
+      risk,
+      researchSummary,
+      cmerd.maxMarketsToInvest,
+    );
   } catch (error) {
     logger.warn(
       { err: error },
@@ -1196,20 +2021,10 @@ let researchSummary: string;
 
     decision = {
       decision: "NO_TRADE",
-      symbol: "",
-      side: "HOLD",
-      probability: 0,
-      expectedReturnPct: 0,
-      expectedNetProfitUsd: 0,
-      stopLossPct: risk.stopLossPct,
-      takeProfitPct: risk.takeProfitPct,
-      strategyName: "SAFE_NO_TRADE",
-      strategyDescription:
-        "No operar mientras los proveedores de IA no estén disponibles.",
-      reasoning:
-        "OpenAI, Gemini y Groq fallaron o agotaron su cuota. El sistema no inventa una decisión.",
-      riskReasoning:
-        "Protección de capital: sin confirmación válida de IA no se permite abrir una posición.",
+      reasoning: "OpenAI, Gemini y Groq fallaron o agotaron su cuota. El sistema no inventa una decisión.",
+      riskReasoning: "Protección de capital: sin confirmación válida de IA no se permite abrir una posición.",
+      candidateEvaluations: [],
+      positions: [],
     };
   }
 
@@ -1221,14 +2036,28 @@ let researchSummary: string;
   return { risk, candidates: top, decision, researchSummary };
 }
 
-export async function persistAIPlan(result: AIPrepareResult): Promise<void> {
-  const selected = result.candidates.find(c => c.symbol === result.decision.symbol);
-  logger.info({
-    decision: result.decision,
-    risk: result.risk,
-    selected: selected ? {
-      symbol: selected.symbol,
-      price: selected.price,
-    } : null,
-  }, "AI trading plan prepared");
+export async function persistAIPlan(
+  result: AIPrepareResult,
+): Promise<void> {
+  const selected = result.decision.positions.map(position => ({
+    position,
+    candidate: result.candidates.find(
+      candidate => candidate.symbol === position.symbol,
+    ),
+  }));
+
+  logger.info(
+    {
+      decision: result.decision,
+      risk: result.risk,
+      selected: selected.map(({ position, candidate }) => ({
+        symbol: position.symbol,
+        side: position.side,
+        price: candidate?.price ?? null,
+        probability: position.probability,
+        capitalAllocationUsd: position.capitalAllocationUsd,
+      })),
+    },
+    "AI trading plan prepared",
+  );
 }
