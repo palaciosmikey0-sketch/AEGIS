@@ -88,7 +88,13 @@ function analyzeHistory(symbol: string, bars: IBKRHistoricalBar[]): QuantCandida
   };
 }
 
-function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number, maxLeverageRatio: number): DynamicRiskPlan {
+function buildDynamicRiskPlan(
+  capitalUsd: number,
+  buyingPowerUsd: number,
+  maxLeverageRatio: number,
+  fractionalSharesEnabled: boolean,
+  allowShort: boolean,
+): DynamicRiskPlan {
   const capital = Math.max(
     0,
     Math.min(
@@ -137,10 +143,10 @@ function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number, maxLev
         ? maxLeverageRatio
         : 1,
 
-    fractionalSharesEnabled: true,
+    fractionalSharesEnabled,
 
-    // No se fuerza short selling.
-    allowShort: false,
+    // La IA puede proponer SHORT únicamente si la cuenta lo permite.
+    allowShort,
 
 
     commissionOpenUsd: OPEN_COMMISSION_USD,
@@ -1591,6 +1597,9 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
     Number.isFinite(configuredMaxLeverage) && configuredMaxLeverage >= 1
       ? configuredMaxLeverage
       : 1;
+  const fractionalSharesEnabled =
+    riskSettingsRows[0]?.fractionalSharesEnabled ?? true;
+  const allowShort = riskSettingsRows[0]?.allowShort ?? false;
 
   const cmerd = await determineCMerd(
     capital,
@@ -1625,6 +1634,8 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
     capital,
     effectiveBuyingPower,
     maxLeverageRatio,
+    fractionalSharesEnabled,
+    allowShort,
   );
   // La gestión de riesgo pertenece únicamente a esta sesión.
   // NO se persiste en riskSettingsTable.
