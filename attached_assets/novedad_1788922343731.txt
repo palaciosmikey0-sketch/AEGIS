@@ -1,0 +1,1556 @@
+new = '''export interface AITradeDecision {
+  decision: "TRADE" | "NO_TRADE";
+  reasoning: string;
+  riskReasoning: string;
+  candidateEvaluations: AICandidateEvaluation[];
+  positions: AIPositionSelection[];
+npm run typecheckTYPECHECK =========="valuation' \=========="aciones estructurales y financieras.",
+ERROR: No se pudo localizar el bloque legacy basado en primary.
+========== CONTRATO NUEVO ==========
+    30  export interface QuantCandidate {
+    31    symbol: string;
+    32    price: number;
+    33    bars: IBKRHistoricalBar[];
+    34  }
+    35
+    36  export interface AITradeDecision {
+    37    decision: "TRADE" | "NO_TRADE";
+    38    symbol: string;
+    39    side: "BUY" | "SELL" | "HOLD";
+    40    probability: number;
+    41    expectedReturnPct: number;
+    42    expectedNetProfitUsd: number;
+    43    stopLossPct: number;
+    44    takeProfitPct: number;
+    45    strategyName: string;
+    46    strategyDescription: string;
+    47    reasoning: string;
+    48    riskReasoning: string;
+    49    candidateEvaluations?: AICandidateEvaluation[];
+    50    positions?: AIPositionSelection[];
+    51  }
+    52
+    53  export interface AICandidateEvaluation {
+    54    symbol: string;
+    55    side: "BUY" | "SELL" | "HOLD";
+    56    probability: number;
+    57    expectedReturnPct: number;
+    58    expectedNetProfitUsd: number;
+    59    stopLossPct: number;
+    60    takeProfitPct: number;
+    61    strategyName: string;
+    62    strategyDescription: string;
+    63    reasoning: string;
+    64    riskReasoning: string;
+    65  }
+    66
+    67
+    68  export interface AIPositionSelection {
+    69    symbol: string;
+    70    side: "BUY" | "SELL";
+    71    probability: number;
+    72    capitalAllocationPct: number;
+    73    capitalAllocationUsd: number;
+    74    leverageRatio: number;
+    75    expectedReturnPct: number;
+    76    expectedNetProfitUsd: number;
+    77    stopLossPct: number;
+    78    takeProfitPct: number;
+    79    strategyName: string;
+    80    strategyDescription: string;
+
+========== RESTOS DE primary / positions[0] ==========
+1502:  const primary = normalizedPositions[0];
+1504:  const selectedEvaluation = evaluations.find(
+1507:      String(primary.symbol || "").toUpperCase(),
+1529:    symbol: String(primary.symbol),
+1530:    side: String(primary.side).toUpperCase() as "BUY" | "SELL",
+1531:    probability: Number(primary.probability),
+1532:    expectedReturnPct: Number(primary.expectedReturnPct || 0),
+1533:    expectedNetProfitUsd: Number(primary.expectedNetProfitUsd || 0),
+1534:    stopLossPct: Number(primary.stopLossPct ?? risk.stopLossPct),
+1535:    takeProfitPct: Number(primary.takeProfitPct ?? risk.takeProfitPct),
+1536:    strategyName: String(primary.strategyName || "AI_AUTONOMOUS"),
+1539:        primary.strategyDescription ||
+1540:        selectedEvaluation?.strategyDescription ||
+1544:      primary.reasoning ||
+1545:      selectedEvaluation?.reasoning ||
+1549:      primary.riskReasoning ||
+1550:      selectedEvaluation?.riskReasoning ||
+
+========== TYPECHECK ==========
+
+> @workspace/api-server@0.0.0 typecheck
+> tsc -p tsconfig.json --noEmit
+
+npm notice
+npm notice New minor version of npm available! 11.6.2 -> 11.19.1
+npm notice Changelog: 
+https://github.com/npm/cli/releases/tag/v11.19.1
+npm notice To update run: npm install -g npm@11.19.1
+npm notice
+~/.../artifacts/api-server$ 
+
+Perfecto: no se modificó el archivo, y el typecheck sigue pasando. El fallo fue únicamente del script de búsqueda/reemplazo.
+
+La causa probable es que el delimitador final buscaba exactamente:
+
+\n}\n\nasync function getConnectedIBKR
+
+pero tu archivo tiene una variación de espacios o saltos de línea. Además, el reemplazo anterior era demasiado frágil porque dependía de coincidencias literales completas.
+
+Hazlo ahora de forma más robusta, usando marcadores reales que ya sabemos que existen: desde const primary = normalizedPositions[0]; hasta el cierre de la función decideTrade, identificado por async function getConnectedIBKR.
+
+Primero, ejecuta este reemplazo:
+
+cd ~/workspace/artifacts/api-server || exit 1
+
+cp src/lib/ai-trading-orchestrator.ts \
+  src/lib/ai-trading-orchestrator.ts.before-remove-legacy-decision-retry
+
+python3 <<'PY'
+from pathlib import Path
+import re
+
+path = Path("src/lib/ai-trading-orchestrator.ts")
+text = path.read_text()
+
+old_contract = r'''export interface AITradeDecision \{
+  decision: "TRADE" \| "NO_TRADE";
+  symbol: string;
+  side: "BUY" \| "SELL" \| "HOLD";
+  probability: number;
+  expectedReturnPct: number;
+  expectedNetProfitUsd: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+  strategyName: string;
+  strategyDescription: string;
+  reasoning: string;
+  riskReasoning: string;
+  candidateEvaluations\?: AICandidateEvaluation\[\];
+  positions\?: AIPositionSelection\[\];
+\}'''
+
+new_contract = '''export interface AITradeDecision {
+  decision: "TRADE" | "NO_TRADE";
+  reasoning: string;
+  riskReasoning: string;
+  candidateEvaluations: AICandidateEvaluation[];
+  positions: AIPositionSelection[];
+}'''
+
+text, contract_count = re.subn(
+    old_contract,
+    new_contract,
+    text,
+    count=1,
+)
+
+if contract_count != 1:
+    raise SystemExit(
+        f"ERROR: Se esperaban 1 contrato AITradeDecision antiguo; encontrados {contract_count}."
+    )
+
+start_marker = "  const primary = normalizedPositions[0];"
+start = text.find(start_marker)
+
+if start == -1:
+    raise SystemExit(
+        "ERROR: No se encontró el inicio del bloque legacy 'const primary = normalizedPositions[0];'."
+    )
+
+end_marker = "\nasync function getConnectedIBKR"
+end = text.find(end_marker, start)
+
+if end == -1:
+    raise SystemExit(
+        "ERROR: No se encontró el final mediante 'async function getConnectedIBKR'."
+    )
+
+new_tail = '''  logger.info(
+    {
+      positionsCount: normalizedPositions.length,
+      positions: normalizedPositions.map(position => ({
+        symbol: position.symbol,
+        side: position.side,
+        probability: position.probability,
+        capitalAllocationUsd: position.capitalAllocationUsd,
+        capitalAllocationPct: position.capitalAllocationPct,
+        leverageRatio: position.leverageRatio,
+        expectedNetProfitUsd: position.expectedNetProfitUsd,
+      })),
+      evaluatedCandidates: evaluations.length,
+    },
+    "AI autonomous positions selected",
+  );
+
+  return {
+    decision: "TRADE",
+    reasoning:
+      "El agente IA seleccionó una o más posiciones válidas para ejecución.",
+    riskReasoning:
+      "Las posiciones seleccionadas sobrevivieron las validaciones estructurales y financieras.",
+    candidateEvaluations: evaluations,
+    positions: normalizedPositions,
+  };
+}
+'''
+
+text = text[:start] + new_tail + text[end:]
+
+path.write_text(text)
+
+print("OK: contrato AITradeDecision migrado")
+print("OK: compatibilidad basada en positions[0] eliminada")
+PY
+
+echo
+echo "========== CONTRATO NUEVO =========="
+nl -ba src/lib/ai-trading-orchestrator.ts | sed -n '30,70p'
+
+echo
+echo "========== VERIFICACIÓN DE primary / positions[0] =========="
+grep -RIn \
+  --exclude-dir=node_modules \
+  --exclude='*.backup*' \
+  --exclude='*.before-*' \
+  --exclude='*.pre-*' \
+  -E 'const primary|positions\[0\]|selectedEvaluation' \
+  src/lib/ai-trading-orchestrator.ts \
+  || true
+
+echo
+echo "========== TYPECHECK =========="
+npm run typecheck
+Qué debería ocurrir
+
+Esta vez:
+
+El contrato de AITradeDecision debe reducirse a:
+decision
+reasoning
+riskReasoning
+candidateEvaluations
+positions
+Deben desaparecer estas líneas del final de decideTrade():
+const primary = normalizedPositions[0];
+
+y toda la lógica de:
+
+selectedEvaluation
+symbol: primary.symbol
+side: primary.side
+probability: primary.probability
+Ahora sí espero errores de TypeScript, porque hay consumidores que usan los campos eliminados, especialmente:
+src/lib/agent-engine.ts
+src/routes/agent.ts
+persistAIPlan()
+el fallback SAFE_NO_TRADE alrededor de la línea 2099.
+
+Si el reemplazo se completa, no arregles todavía los errores manualmente. Pásame la salida completa de:
+
+========== TYPECHECK ==========
+
+porque esos errores nos darán el mapa exacto de la siguiente migración, y podremos convertir todos los consumidores al modelo multi-posición sin reintroducir ninguna compatibilidad basada en el “primer elemento”.
+
+sábado 21:19
+Pegado text(4).txt
+Documento
+Pegado text(5).txt
+Documento
+Pegado text(6).txt
+Documento
+Pegado text(8).txt
+Documento
+Pegado text(9).txt
+Documento
+Pegado text(10).txt
+Documento
+OPENAI_1
+   ↓ si no tiene tokens / falla
+OPENAI_2
+   ↓
+GEMINI_1
+   ↓
+GEMINI_2
+   ↓
+GROQ_1
+   ↓
+GROQ_2-------no- una linea para el que analiza y otra linea para que actualiza---entonces ahi toca acomodar ya que vamos a separar todo me entiendes para que no halla enrredo-----------------------------pero si usted me asegura que el problema que se tiene ahora se puede solucionar y que un solo agente si puede actualizar el pc y analizar y hacer trading entonmces lo dejamos asi, lo digo por que ya me pregunto mucho y me dio a entender que un solo agente ni puede hacer eso
+Pegado text(20260908-144227).txt
+Documento
+Pegado text(20260908-150044).txt
+Documento
+Pegado text(20260908-150205).txt
+Documento
+Se ha pegado el markdown.md
+Archivo
+hoy 22:35
+Pegado text(20260909-033528).txt
+Documento
+repl.txt
+Documento
+
+Sí. Y viendo la auditoría, estoy de acuerdo: no debemos hacer arreglos temporales ni parches que se pierdan al reiniciar.
+
+Lo importante que revela tu salida es esto:
+
+El ciclo autónomo sí tiene un único temporizador protegido por agentLoopTimer.
+Arranca desde src/index.ts después de cargar los pesos desde la base de datos.
+También hay llamadas a startAgentLoop() desde src/routes/agent.ts, pero la protección if (!agentLoopTimer) evita crear un segundo loop mientras el temporizador exista.
+El ciclo real ejecuta prepareAITradingPlan().
+Ahí está la cadena principal de IA y los proveedores OpenAI → Gemini → Groq.
+La solución correcta debe modificar los archivos fuente reales y persistentes del proyecto, y luego verificarse con compilación/reinicio.
+
+⚠️ Hay un detalle importante: aunque agentLoopTimer evita duplicar el loop en condiciones normales, actualmente no veo en la salida una protección explícita contra dos runAgentCycle() ejecutándose simultáneamente si en algún momento se dispara el ciclo desde otro mecanismo futuro o si se modifica el arranque.
+
+Por tanto, de ahora en adelante vamos a trabajar con esta regla:
+
+Diagnóstico → copia de seguridad permanente → modificación del archivo fuente real → compilación/verificación → prueba → reinicio → auditoría posterior.
+
+Nada de cambios en memoria, comandos que solo funcionen durante una sesión, ni soluciones que desaparezcan después de reiniciar.
+
+El siguiente paso debe ser revisar src/routes/agent.ts y el contenido completo de prepareAITradingPlan(), porque allí está la otra parte del sistema que puede arrancar el loop o provocar ejecuciones repetidas. Después podremos hacer una modificación permanente y controlada, directamente en los archivos correctos.
+
+ok, pasame el comando
+
+Ejecuta este comando. No modifica ningún archivo; solo muestra las dos zonas que necesitamos revisar antes de hacer un cambio permanente:
+
+cd /home/runner/workspace/artifacts/api-server || exit 1
+
+echo "=================================================="
+echo "  AUDITORÍA FINAL DE ARRANQUES Y ORQUESTADOR IA"
+echo "=================================================="
+
+echo
+echo "===== 1. src/routes/agent.ts COMPLETO ====="
+sed -n '1,360p' src/routes/agent.ts
+
+echo
+echo "===== 2. prepareAITradingPlan() ====="
+grep -n -B 20 -A 420 \
+  'export async function prepareAITradingPlan' \
+  src/lib/ai-trading-orchestrator.ts
+
+echo
+echo "===== 3. FUNCIÓN aiResponse() Y SUS PROVIDERS ====="
+sed -n '130,430p' src/lib/ai-trading-orchestrator.ts
+
+echo
+echo "===== 4. TODAS LAS LLAMADAS A startAgentLoop ====="
+grep -RIn \
+  'startAgentLoop()' \
+  src \
+  --include='*.ts'
+
+echo
+echo "===== 5. TODAS LAS LLAMADAS A prepareAITradingPlan ====="
+grep -RIn \
+  'prepareAITradingPlan()' \
+  src \
+  --include='*.ts'
+
+echo
+echo "=================================================="
+echo "NO SE HA MODIFICADO NINGÚN ARCHIVO"
+echo "=================================================="
+
+Pégame toda la salida. Con eso te daré el siguiente comando para hacer la modificación directamente y de forma permanente en el código fuente, no un arreglo temporal.
+
+~/workspace$ cd /home/runner/workspace/artifacts/api-server || exit 1
+
+echo "=================================================="
+echo "  AUDITORÍA FINAL DE ARRANQUES Y ORQUESTADOR IA"
+echo "=================================================="
+
+echo
+echo "===== 1. src/routes/agent.ts COMPLETO ====="
+sed -n '1,360p' src/routes/agent.ts
+
+echo
+echo "===== 2. prepareAITradingPlan() ====="
+grep -n -B 20 -A 420 \
+  'export async function prepareAITradingPlan' \
+  src/lib/ai-trading-orchestrator.ts
+
+echo
+echo "===== 3. FUNCIÓN aiResponse() Y SUS PROVIDERS ====="
+sed -n '130,430p' src/lib/ai-trading-orchestrator.ts
+
+echo
+echo "===== 4. TODAS LAS LLAMADAS A startAgentLoop ====="
+grep -RIn \
+  'startAgentLoop()' \
+  src \
+  --include='*.ts'
+
+echo
+echo "===== 5. TODAS LAS LLAMADAS A prepareAITradingPlan ====="
+grep -RIn \
+  'prepareAITradingPlan()' \
+  src \
+  --include='*.ts'
+
+echo
+echo "=================================================="
+==================================================
+  AUDITORÍA FINAL DE ARRANQUES Y ORQUESTADOR IA
+==================================================
+
+===== 1. src/routes/agent.ts COMPLETO =====
+import { Router, type IRouter } from "express";
+import { v4 as uuidv4 } from "uuid";
+import { openai } from "../lib/openai-client";
+import { db, agentConfigTable, agentLogsTable, ordersTable, ibkrConfigTable } from "@workspace/db";
+import { eq, desc } from "drizzle-orm";
+import {
+  GetAgentStatusResponse,
+  StartAgentResponse,
+  StopAgentResponse,
+  PauseAgentResponse,
+  GetAgentLogsResponse,
+  SendCommandBody,
+  SendCommandResponse,
+  GetAgentLogsQueryParams,
+} from "@workspace/api-zod";
+import {
+  getAgentState,
+  addLog,
+  getConfiguredMarketData,
+  generateSignalWithAI,
+  startAgentLoop,
+} from "../lib/agent-engine";
+import { IBKRClient } from "../lib/ibkr-client";
+import { prepareAITradingPlan } from "../lib/ai-trading-orchestrator";
+
+const router: IRouter = Router();
+
+async function ensureAgentConfig() {
+  const rows = await db.select().from(agentConfigTable).where(eq(agentConfigTable.id, "singleton"));
+  if (rows.length === 0) {
+    await db.insert(agentConfigTable).values({ id: "singleton" }).onConflictDoNothing();
+  }
+}
+
+router.get("/agent/status", async (req, res): Promise<void> => {
+  await ensureAgentConfig();
+  const state = await getAgentState();
+  const uptime = state.startedAt ? Math.floor((Date.now() - state.startedAt.getTime()) / 1000) : null;
+  res.json(GetAgentStatusResponse.parse({
+    state: state.state,
+    mode: state.mode,
+    uptime,
+    tradesCount: state.tradesCount,
+    lastActivity: state.updatedAt?.toISOString() ?? null,
+    errorMessage: state.errorMessage,
+    activeStrategiesCount: state.activeStrategiesCount,
+  }));
+});
+
+router.post("/agent/start", async (req, res): Promise<void> => {
+  await ensureAgentConfig();
+
+  // Sync agent mode from IBKR config so the dashboard badge reflects the real mode
+  const ibkrRows = await db
+    .select()
+    .from(ibkrConfigTable)
+    .where(eq(ibkrConfigTable.id, "singleton"));
+
+  const agentMode =
+    (ibkrRows[0]?.mode === "live" && ibkrRows[0]?.connected)
+      ? "live"
+      : "paper";
+
+  await db
+    .update(agentConfigTable)
+    .set({
+      state: "running",
+      mode: agentMode,
+      startedAt: new Date(),
+      errorMessage: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(agentConfigTable.id, "singleton"));
+
+  await addLog(
+    "info",
+    "agent",
+    Agente IA iniciado en modo ${agentMode.toUpperCase()} — comenzando análisis autónomo
+  );
+
+  // Start the real autonomous AI trading loop.
+  // The loop itself verifies that the agent is in "running" state
+  // before performing any analysis or operation.
+  startAgentLoop();
+
+  const state = await getAgentState();
+  const uptime = state.startedAt
+    ? Math.floor((Date.now() - state.startedAt.getTime()) / 1000)
+    : null;
+
+  res.json(
+    StartAgentResponse.parse({
+      state: state.state,
+      mode: state.mode,
+      uptime,
+      tradesCount: state.tradesCount,
+      lastActivity: state.updatedAt?.toISOString() ?? null,
+      errorMessage: null,
+      activeStrategiesCount: state.activeStrategiesCount,
+    })
+  );
+});
+
+router.post("/agent/stop", async (req, res): Promise<void> => {
+  await ensureAgentConfig();
+  await db.update(agentConfigTable)
+    .set({ state: "stopped", startedAt: null, updatedAt: new Date() })
+    .where(eq(agentConfigTable.id, "singleton"));
+  await addLog("info", "agent", "Agent stopped by user");
+  const state = await getAgentState();
+  res.json(StopAgentResponse.parse({ state: state.state, mode: state.mode, uptime: null, tradesCount: state.tradesCount, lastActivity: state.updatedAt?.toISOString() ?? null, errorMessage: null, activeStrategiesCount: state.activeStrategiesCount }));
+});
+
+router.post("/agent/pause", async (req, res): Promise<void> => {
+  await ensureAgentConfig();
+  await db.update(agentConfigTable)
+    .set({ state: "paused", updatedAt: new Date() })
+    .where(eq(agentConfigTable.id, "singleton"));
+  await addLog("info", "agent", "Agent paused — holding current positions");
+  const state = await getAgentState();
+  const uptime = state.startedAt ? Math.floor((Date.now() - state.startedAt.getTime()) / 1000) : null;
+  res.json(PauseAgentResponse.parse({ state: state.state, mode: state.mode, uptime, tradesCount: state.tradesCount, lastActivity: state.updatedAt?.toISOString() ?? null, errorMessage: null, activeStrategiesCount: state.activeStrategiesCount }));
+});
+
+router.get("/agent/logs", async (req, res): Promise<void> => {
+  const params = GetAgentLogsQueryParams.safeParse(req.query);
+  const limit = params.success ? (params.data.limit ?? 100) : 100;
+  const offset = params.success ? (params.data.offset ?? 0) : 0;
+
+  const logs = await db.select().from(agentLogsTable)
+    .orderBy(desc(agentLogsTable.timestamp))
+    .limit(limit)
+    .offset(offset);
+
+  res.json(GetAgentLogsResponse.parse(logs.map(l => ({
+    id: l.id,
+    timestamp: l.timestamp.toISOString(),
+    level: l.level,
+    message: l.message,
+    category: l.category,
+    symbol: l.symbol,
+    details: l.details,
+  }))));
+});
+
+router.post("/agent/command", async (req, res): Promise<void> => {
+  const parsed = SendCommandBody.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+
+  const { text } = parsed.data;
+  const cmdId = uuidv4();
+  const actions: string[] = [];
+  let status: "executed" | "pending" | "rejected" | "error" = "executed";
+  let interpretation = "";
+  let errorMessage: string | null = null;
+
+  const lower = text.toLowerCase();
+
+  // Helper: extract symbol from command
+  function extractSymbol(pattern: RegExp): string | null {
+    const m = lower.match(pattern);
+    return m ? m[1].toUpperCase() : null;
+  }
+
+  try {
+    // BUY — English and Spanish
+    const buyMatch = lower.match(/(?:comprar?|buy)\s+(\d+(?:\.\d+)?)\s+([a-z.]+)/);
+    if (buyMatch) {
+      const qty = parseFloat(buyMatch[1]);
+      const symbol = buyMatch[2].toUpperCase();
+      const market = await getConfiguredMarketData(symbol);
+      interpretation = Comprar ${qty} acciones de ${symbol} al precio de mercado ($${market.price.toFixed(2)});
+      const ibkrRows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+      const ibkrConfig = ibkrRows[0];
+      const usesBroker = !!(
+        ibkrConfig?.connected &&
+        ibkrConfig.gatewayUrl &&
+        (ibkrConfig.mode === "live" || ibkrConfig.gatewayUrl !== "https://localhost:5000")
+      );
+      if (usesBroker) {
+        const client = new IBKRClient(ibkrConfig.gatewayUrl, ibkrConfig.accountId);
+        const contract = await client.searchContract(symbol);
+        if (!contract) throw new Error(No se encontró el contrato de IBKR para ${symbol});
+        const result = await client.placeOrder({ conid: contract.conid, orderType: "MKT", side: "BUY", quantity: qty, tif: "DAY", referrer: "AEGIS-Command" });
+        let ibkrOrderId = result.orderId;
+        if (result.replyId && !ibkrOrderId) {
+          const confirmed = await client.confirmOrderReply(result.replyId);
+          ibkrOrderId = confirmed.orderId;
+        }
+        if (!ibkrOrderId) {
+          throw new Error("IBKR no devolvió un orderId después de enviar/confirmar la orden.");
+        }
+        const orderId = String(ibkrOrderId);
+        await db.insert(ordersTable).values({ id: orderId, symbol, side: "buy", quantity: qty, orderType: "market", status: "pending", agentGenerated: false });
+        actions.push(Orden de COMPRA enviada a IBKR: ${qty} x ${symbol} @ mercado);
+        status = "pending";
+        await addLog("trade", "command", Comando: COMPRA ${qty} ${symbol} enviado a IBKR, symbol, { command: text, ibkrOrderId });
+      } else {
+        throw new Error("IBKR no está conectado/autenticado. No se ejecutan órdenes simuladas.");
+      }
+    }
+    // SELL — English and Spanish
+    else if (lower.match(/(?:vender?|sell)\s+(\d+(?:\.\d+)?)\s+([a-z.]+)/)) {
+      const sellMatch = lower.match(/(?:vender?|sell)\s+(\d+(?:\.\d+)?)\s+([a-z.]+)/)!;
+      const qty = parseFloat(sellMatch[1]);
+      const symbol = sellMatch[2].toUpperCase();
+      const market = await getConfiguredMarketData(symbol);
+      interpretation = Vender ${qty} acciones de ${symbol} al precio de mercado ($${market.price.toFixed(2)});
+      const ibkrRows = await db.select().from(ibkrConfigTable).where(eq(ibkrConfigTable.id, "singleton"));
+      const ibkrConfig = ibkrRows[0];
+      const usesBroker = !!(
+        ibkrConfig?.connected &&
+        ibkrConfig.gatewayUrl &&
+        (ibkrConfig.mode === "live" || ibkrConfig.gatewayUrl !== "https://localhost:5000")
+      );
+      if (usesBroker) {
+        const client = new IBKRClient(ibkrConfig.gatewayUrl, ibkrConfig.accountId);
+        const contract = await client.searchContract(symbol);
+        if (!contract) throw new Error(No se encontró el contrato de IBKR para ${symbol});
+        const result = await client.placeOrder({ conid: contract.conid, orderType: "MKT", side: "SELL", quantity: qty, tif: "DAY", referrer: "AEGIS-Command" });
+        let ibkrOrderId = result.orderId;
+        if (result.replyId && !ibkrOrderId) {
+          const confirmed = await client.confirmOrderReply(result.replyId);
+          ibkrOrderId = confirmed.orderId;
+        }
+        if (!ibkrOrderId) {
+          throw new Error("IBKR no devolvió un orderId después de enviar/confirmar la orden.");
+        }
+        const orderId = String(ibkrOrderId);
+        await db.insert(ordersTable).values({ id: orderId, symbol, side: "sell", quantity: qty, orderType: "market", status: "pending", agentGenerated: false });
+        actions.push(Orden de VENTA enviada a IBKR: ${qty} x ${symbol} @ mercado);
+        status = "pending";
+        await addLog("trade", "command", Comando: VENTA ${qty} ${symbol} enviado a IBKR, symbol, { command: text, ibkrOrderId });
+      } else {
+        throw new Error("IBKR no está conectado/autenticado. No se ejecutan órdenes simuladas.");
+      }
+    }
+    // AI FULL PLAN — el panel ya no se limita a comandos regex; puede pedir al
+    // agente que reconstruya riesgo + estrategia + investigación + veredicto.
+    else if (/(plan|estrategia|oportunidad|mercado completo|preparar|prepara|mejor operación|mejor oportunidad)/.test(lower)) {
+      interpretation = "Ejecutar análisis autónomo completo de los agentes IA";
+      actions.push("Consultando capital y poder de compra actuales de IBKR");
+      const plan = await prepareAITradingPlan();
+      actions.push(Gestión de riesgo: $${plan.risk.capitalUsd.toFixed(2)} | SL ${plan.risk.stopLossPct}% | TP ${plan.risk.takeProfitPct}%);
+      const positions = plan.decision.positions;
+
+      actions.push(
+        Veredicto IA: ${plan.decision.decision} | posiciones seleccionadas: ${positions.length},
+      );
+
+      for (const position of positions) {
+        actions.push(
+          ${position.symbol} ${position.side} | estrategia ${position.strategyName} | probabilidad ${position.probability.toFixed(1)}%,
+        );
+      }
+
+      actions.push(plan.decision.reasoning);
+
+      const symbols = positions.map(position => position.symbol);
+
+      await addLog(
+        "signal",
+        "command",
+        Plan autónomo solicitado: ${plan.decision.decision} | ${symbols.join(", ") || "sin posiciones"},
+        positions.length === 1 ? positions[0].symbol : undefined,
+        { plan },
+      );
+    }
+    // START — iniciar, start, correr, activar
+      else if (/iniciar|start|correr|activar|empezar/.test(lower)) {
+        interpretation = "Iniciar el agente autónomo de trading";
+
+        await db
+          .update(agentConfigTable)
+          .set({
+            state: "running",
+            startedAt: new Date(),
+            updatedAt: new Date(),
+            errorMessage: null,
+          })
+          .where(eq(agentConfigTable.id, "singleton"));
+
+        startAgentLoop();
+
+        actions.push(
+          "Agente IA activado — iniciando análisis autónomo de capital, riesgo, mercado, estrategia y órdenes"
+        );
+
+        await addLog(
+          "info",
+          "command",
+          "Agente IA iniciado desde el panel de comandos",
+          undefined,
+          { command: text }
+        );
+      }
+    // STOP — detener, parar, stop, halt
+    else if (/detener|parar|stop|halt|matar/.test(lower)) {
+      interpretation = "Detener el agente de trading";
+      actions.push("Agente detenido");
+      await db.update(agentConfigTable).set({ state: "stopped", updatedAt: new Date() }).where(eq(agentConfigTable.id, "singleton"));
+      await addLog("info", "command", Comando: Detener agente, undefined, { command: text });
+    }
+    // PAUSE — pausar, pause
+    else if (/pausar|pause/.test(lower)) {
+      interpretation = "Pausar el agente de trading";
+      actions.push("Agente en pausa — posiciones activas mantenidas");
+      await db.update(agentConfigTable).set({ state: "paused", updatedAt: new Date() }).where(eq(agentConfigTable.id, "singleton"));
+      await addLog("info", "command", Comando: Pausar agente, undefined, { command: text });
+    }
+    // ANALYZE — analizar, escanear, revisar, analyze, scan, check
+    else if (/analizar|escanear|revisar|analyze|scan|check/.test(lower)) {
+      const sym = extractSymbol(/(?:analizar|escanear|revisar|analyze|scan|check)\s+([a-z.]+)/) ?? "MERCADO";
+      const market = sym !== "MERCADO" ? await getConfiguredMarketData(sym) : null;
+      const signal = market ? await generateSignalWithAI(market.indicators, market.price, sym, { changePct: market.changePct, volume: market.volume }) : null;
+      interpretation = Análisis técnico de ${sym};
+      if (market && signal) {
+        actions.push(Precio actual: $${market.price.toFixed(2)});
+        actions.push(RSI: ${market.indicators.rsi?.toFixed(1) ?? "N/A"} | MACD: ${market.indicators.macd?.toFixed(2) ?? "N/A"});
+        actions.push(Señal: ${signal.type.toUpperCase()} — ${signal.reason});
+        actions.push(Confianza: ${(signal.confidence * 100).toFixed(0)}%);
+      } else {
+        actions.push("Análisis de mercado completo solicitado");
+      }
+      await addLog("signal", "command", Análisis solicitado: ${sym}, sym === "MERCADO" ? undefined : sym, { command: text });
+    }
+    else {
+      interpretation = "Consultando al agente IA...";
+
+      const response = await openai.responses.create({
+        model: "gpt-5.5",
+        instructions: 
+    Eres el agente IA de una plataforma de trading.
+
+    Tu función en esta etapa es conversar con el usuario y comprender sus
+    solicitudes relacionadas con el mercado, análisis, estrategias y trading.
+
+    IMPORTANTE:
+    - No inventes precios, posiciones, saldos ni datos de mercado.
+    - Todavía no tienes autorización para ejecutar una operación desde este bloque.
+    - Si el usuario solicita una operación, explica que primero debe pasar por
+      el sistema de análisis, riesgo y aprobación.
+    - Responde en español salvo que el usuario escriba en otro idioma.
+    - Sé claro y conciso.
+    ,
+        input: text,
+      });
+
+      const aiText = response.output_text?.trim();
+
+      if (!aiText) {
+        throw new Error("El agente IA no devolvió una respuesta.");
+      }
+
+      actions.push(aiText);
+      status = "executed";
+
+
+===== 2. prepareAITradingPlan() =====
+1503-    if (!accounts || accounts.length === 0) {
+1504-      throw new Error("IBKR Gateway respondió pero no devolvió cuentas");
+1505-    }
+1506-
+1507-    const accountId = config.accountId || accounts[0];
+1508-
+1509-    if (!accounts.includes(accountId)) {
+1510-      throw new Error(
+1511-        La cuenta configurada ${accountId} no está disponible en IBKR
+1512-      );
+1513-    }
+1514-  } catch (err) {
+1515-    throw new Error(
+1516-      IBKR Gateway no responde correctamente: ${err instanceof Error ? err.message : String(err)}
+1517-    );
+1518-  }
+1519-
+1520-  return { client, config };
+1521-}
+1522-
+1523:export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
+1524-  const { client } = await getConnectedIBKR();
+1525-  const summary = await client.getAccountSummary();
+1526-  const amount = (...keys: string[]) => {
+1527-    for (const key of keys) {
+1528-      const exact = summary[key];
+1529-      const found = exact ?? summary[Object.keys(summary).find(k => k.toLowerCase() === key.toLowerCase()) ?? ""];
+1530-      if (found) {
+1531-        const n = Number(String(found.amount).replace(/,/g, "").replace(/[A-Z]$/i, ""));
+1532-        if (Number.isFinite(n)) return n;
+1533-      }
+1534-    }
+1535-    return 0;
+1536-  };
+1537-  const buyingPower = amount("buyingpower", "availablefunds");
+1538-  const cashBalance = amount("totalcashvalue", "cashbalance");
+1539-  const netLiquidation = amount(
+1540-    "netliquidation",
+1541-    "netliquidationvalue",
+1542-    "equitywithloanvalue"
+1543-  );
+1544-
+1545-  // IBKR broker-side values.
+1546-  // buyingPower is NOT used as the agent's trading capital because it can
+1547-  // include margin/leverage. Cash is the safer broker-side availability value.
+1548-  const ibkrAvailableCapital =
+1549-    cashBalance > 0
+1550-      ? cashBalance
+1551-      : netLiquidation > 0
+1552-        ? netLiquidation
+1553-        : buyingPower;
+1554-
+1555-  if (ibkrAvailableCapital <= 0) {
+1556-    throw new Error("IBKR no reportó capital/poder de compra disponible");
+1557-  }
+1558-
+1559-  // El capital de la sesión es EXCLUSIVAMENTE el capital REAL
+1560-  // disponible en IBKR. No se utiliza capital configurado ni persistido.
+1561-  const capital = ibkrAvailableCapital;
+1562-
+1563-  // Keep the broker buying power separately for information/risk reporting.
+1564-  /*
+1565-   * CAPITAL REAL Y BUYING POWER SON DOS CONCEPTOS DISTINTOS.
+1566-   *
+1567-   * capital:
+1568-   *   dinero/equity disponible de la cuenta.
+1569-   *
+1570-   * buyingPower:
+1571-   *   capacidad operativa que IBKR permite utilizar,
+1572-   *   incluyendo el efecto del margen cuando corresponda.
+1573-   *
+1574-   * La IA recibe ambos valores por separado.
+1575-   */
+1576-  const effectiveBuyingPower =
+1577-    buyingPower > 0
+1578-      ? Math.max(buyingPower, capital)
+1579-      : capital;
+1580-
+1581-  const riskSettingsRows = await db
+1582-    .select()
+1583-    .from(riskSettingsTable)
+1584-    .where(eq(riskSettingsTable.id, "singleton"));
+1585-
+1586-  const configuredMaxLeverage = Number(
+1587-    riskSettingsRows[0]?.maxLeverageRatio,
+1588-  );
+1589-
+1590-  const maxLeverageRatio =
+1591-    Number.isFinite(configuredMaxLeverage) && configuredMaxLeverage >= 1
+1592-      ? configuredMaxLeverage
+1593-      : 1;
+1594-
+1595-  const cmerd = await determineCMerd(
+1596-    capital,
+1597-    effectiveBuyingPower,
+1598-  );
+1599-
+1600-  logger.info(
+1601-    {
+1602-      capital,
+1603-      buyingPower: effectiveBuyingPower,
+1604-      maxMarketsToInvest: cmerd.maxMarketsToInvest,
+1605-      reasoning: cmerd.reasoning,
+1606-    },
+1607-    "CMerd maximum investment markets determined",
+1608-  );
+1609-
+1610-  await addLog(
+1611-    "info",
+1612-    "agent",
+1613-    CMERD RESULTADO REAL → capital=${capital} | buyingPower=${effectiveBuyingPower} | maxMarketsToInvest=${cmerd.maxMarketsToInvest},
+1614-    undefined,
+1615-    {
+1616-      source: "CMerd",
+1617-      capital,
+1618-      buyingPower: effectiveBuyingPower,
+1619-      maxMarketsToInvest: cmerd.maxMarketsToInvest,
+1620-      reasoning: cmerd.reasoning,
+1621-    },
+1622-  );
+1623-
+1624-  const risk = buildDynamicRiskPlan(
+1625-    capital,
+1626-    effectiveBuyingPower,
+1627-    maxLeverageRatio,
+1628-  );
+1629-  // La gestión de riesgo pertenece únicamente a esta sesión.
+1630-  // NO se persiste en riskSettingsTable.
+1631-  
+1632-  await Promise.all(["Inicialización IA: capital leído de IBKR", Gestión de riesgo generada: $${risk.capitalUsd.toFixed(2)}, "Analizando histórico de mercado real de IBKR"].map(async message => logger.info(message)));
+1633-
+1634-  // ============================================================
+1635-  // DESCUBRIMIENTO DINÁMICO MEDIANTE IBKR MARKET SCANNER
+1636-  // ============================================================
+1637-  // No existe un universo fijo de símbolos.
+1638-  //
+1639-  // IBKR descubre dinámicamente los instrumentos activos del mercado
+1640-  // y devuelve directamente symbol + conid.
+1641-  //
+1642-  // El conid devuelto por el scanner se reutiliza para obtener el
+1643-  // histórico. No hacemos searchContract() nuevamente.
+1644-  // ============================================================
+1645-
+1646-
+1647-  // ============================================================
+1648-  // AEGIS — UNIVERSO DE MERCADOS
+1649-  // ============================================================
+1650-  // El universo de análisis ya no se descubre mediante IBKR.
+1651-  // IBKR se conserva exclusivamente para:
+1652-  //   - autenticación/cuenta
+1653-  //   - capital real
+1654-  //   - buying power
+1655-  //   - ejecución posterior en agent-engine
+1656-  //
+1657-  // AEGIS es ahora la fuente de verdad del universo.
+1658-  // ============================================================
+1659-
+1660-  const aegisBridgeUrl = String(
+1661-    process.env.AEGIS_BRIDGE_URL ||
+1662-    "https://fraction-graduate-brewing.ngrok-free.dev",
+1663-  ).replace(/\/$/, "");
+1664-
+1665-  type AegisUniverseResponse = {
+1666-    success?: boolean;
+1667-    universe?: {
+1668-      symbols?: unknown[];
+1669-    };
+1670-    symbols?: unknown[];
+1671-    companies?: unknown[];
+1672-    data?: unknown[];
+1673-  };
+1674-
+1675-  const aegisResponse = await fetch(
+1676-    ${aegisBridgeUrl}/api/universe,
+1677-    {
+1678-      headers: {
+1679-        Accept: "application/json",
+1680-      },
+1681-    },
+1682-  );
+1683-
+1684-  if (!aegisResponse.ok) {
+1685-    throw new Error(
+1686-      AEGIS Bridge ${aegisResponse.status}: ${(
+1687-        await aegisResponse.text()
+1688-      ).slice(0, 500)},
+1689-    );
+1690-  }
+1691-
+1692-  const aegisData =
+1693-    await aegisResponse.json() as AegisUniverseResponse;
+1694-
+1695-  const rawCompanies =
+1696-    Array.isArray(aegisData.universe?.symbols)
+1697-      ? aegisData.universe.symbols
+1698-      : Array.isArray(aegisData.symbols)
+1699-        ? aegisData.symbols
+1700-        : Array.isArray(aegisData.companies)
+1701-          ? aegisData.companies
+1702-          : Array.isArray(aegisData.data)
+1703-            ? aegisData.data
+1704-            : [];
+1705-
+1706-  const aegisUniverse = rawCompanies
+1707-    .map(company => {
+1708-      if (typeof company === "string") {
+1709-        return company.trim().toUpperCase();
+1710-      }
+1711-
+1712-      if (company && typeof company === "object") {
+1713-        const value = company as Record<string, unknown>;
+1714-        return String(
+1715-          value.symbol ||
+1716-          value.ticker ||
+1717-          "",
+1718-        ).trim().toUpperCase();
+1719-      }
+1720-
+1721-      return "";
+1722-    })
+1723-    .filter(Boolean);
+1724-
+1725-  if (!aegisUniverse.length) {
+1726-    throw new Error(
+1727-      "AEGIS no devolvió ningún mercado válido para análisis.",
+1728-    );
+1729-  }
+1730-
+1731-    await addLog(
+1732-      "info",
+1733-      "agent",
+1734-      AEGIS universe loaded: ${aegisUniverse.length} markets,
+1735-    undefined,
+1736-    {
+1737-      source: "AEGIS",
+1738-      universeSize: aegisUniverse.length,
+1739-    },
+1740-  );
+1741-
+1742-  // A partir de aquí el análisis trabaja únicamente con símbolos
+1743-  // proporcionados por AEGIS.
+1744-  const scannedContracts = aegisUniverse.map(symbol => ({
+1745-    symbol,
+1746-  }));
+1747-
+1748-
+1749-  logger.info(
+1750-    {
+1751-      scanner: "MOST_ACTIVE",
+1752-      location: "STK.US.MAJOR",
+1753-      discovered: scannedContracts.length,
+1754-      symbols: scannedContracts.slice(0, 20).map((item) => ({
+1755-        symbol: item.symbol,
+1756-      })),
+1757-    },
+1758-    "IBKR dynamic market scanner completed",
+1759-  );
+1760-
+1761-  if (!scannedContracts.length) {
+1762-    throw new Error("IBKR market scanner no devolvió candidatos");
+1763-  }
+1764-
+1765-  // Limit concurrent historical-data requests to avoid overwhelming
+1766-  // IBKR Client Portal and triggering transient 500/503 responses.
+1767-  const results: Array<QuantCandidate | null> = [];
+1768-
+1769-  // Analizar todos los contratos devueltos por el scanner.
+1770-  const contractsToAnalyze = scannedContracts;
+1771-
+1772-  // Máximo 2 solicitudes históricas simultáneas.
+1773-  const historyConcurrency = 2;
+1774-
+1775-  // Pausa entre lotes para reducir 429/503 de IBKR Client Portal.
+1776-  const historyBatchDelayMs = 750;
+1777-
+1778-  for (let i = 0; i < contractsToAnalyze.length; i += historyConcurrency) {
+1779-    const batch = contractsToAnalyze.slice(i, i + historyConcurrency);
+1780-
+1781-    const batchResults = await Promise.all(
+1782-      batch.map(async (contract) => {
+1783-        try {
+1784-          // const bars = await client.getHistoricalData(
+1785-          //   contract.conid,
+1786-          //   "1y",
+1787-          //   "1d",
+1788-          // );
+1789-
+1790-          const bridgeUrl = String(
+1791-            process.env.AEGIS_BRIDGE_URL ||
+1792-            "https://fraction-graduate-brewing.ngrok-free.dev",
+1793-          ).replace(/\/+$/, "");
+1794-
+1795-          const symbol = String(contract.symbol || "").toUpperCase();
+1796-
+1797-          const syncResponse = await fetch(
+1798-            ${bridgeUrl}/api/companies/${encodeURIComponent(symbol)}/sync-history,
+1799-            {
+1800-              method: "POST",
+1801-              headers: {
+1802-                "Content-Type": "application/json",
+1803-              },
+1804-              body: JSON.stringify({
+1805-                bar: "1d",
+1806-              }),
+1807-              signal: AbortSignal.timeout(60_000),
+1808-            },
+1809-          );
+1810-
+1811-          if (!syncResponse.ok) {
+1812-            throw new Error(
+1813-              AEGIS Bridge no pudo sincronizar ${symbol}:  +
+1814-              ${syncResponse.status} ${(await syncResponse.text()).slice(0, 500)},
+1815-            );
+1816-          }
+1817-
+1818-          const syncData = await syncResponse.json() as {
+1819-            success?: boolean;
+1820-            result?: {
+1821-              firstSync?: boolean;
+1822-            };
+1823-            error?: string;
+1824-          };
+1825-
+1826-          if (!syncData.success) {
+1827-            throw new Error(
+1828-              AEGIS Bridge informó error sincronizando ${symbol}:  +
+1829-              ${syncData.error || "error desconocido"},
+1830-            );
+1831-          }
+1832-
+1833-          const historyResponse = await fetch(
+1834-            ${bridgeUrl}/api/companies/${encodeURIComponent(symbol)}/history?bar=1d,
+1835-            {
+1836-              method: "GET",
+1837-              signal: AbortSignal.timeout(60_000),
+1838-            },
+1839-          );
+1840-
+1841-          if (!historyResponse.ok) {
+1842-            throw new Error(
+1843-              AEGIS Bridge no pudo leer el histórico de ${symbol}:  +
+1844-              ${historyResponse.status} ${(await historyResponse.text()).slice(0, 500)},
+1845-            );
+1846-          }
+1847-
+1848-          const historyData = await historyResponse.json() as {
+1849-            success?: boolean;
+1850-            exists?: boolean;
+1851-            history?: IBKRHistoricalBar[];
+1852-            error?: string;
+1853-          };
+1854-
+1855-          if (
+1856-            !historyData.success ||
+1857-            !historyData.exists ||
+1858-            !Array.isArray(historyData.history)
+1859-          ) {
+1860-            throw new Error(
+1861-              No existe histórico válido para ${symbol}:  +
+1862-              ${historyData.error || "respuesta inválida del Bridge"},
+1863-            );
+1864-          }
+1865-
+1866-          const bars = historyData.history;
+1867-
+1868-          logger.info(
+1869-            {
+1870-              symbol,
+1871-              firstSync: syncData.result?.firstSync ?? false,
+1872-              bars: bars.length,
+1873-            },
+1874-            "AEGIS Bridge historical data loaded",
+1875-          );
+1876-
+1877-          if (bars.length < 120) return null;
+1878-
+1879-          return analyzeHistory(contract.symbol, bars);
+1880-        } catch (error) {
+1881-          logger.warn(
+1882-            {
+1883-              err: error,
+1884-              symbol: contract.symbol,
+1885-            },
+1886-            "AI initialization skipped scanned symbol",
+1887-          );
+1888-          return null;
+1889-        }
+1890-      }),
+1891-    );
+1892-
+1893-    results.push(...batchResults);
+1894-
+1895-    // Esperar antes del siguiente lote para no bombardear IBKR.
+1896-    if (i + historyConcurrency < contractsToAnalyze.length) {
+1897-      await new Promise((resolve) =>
+1898-        setTimeout(resolve, historyBatchDelayMs),
+1899-      );
+1900-    }
+1901-  }
+1902-
+1903-  const candidates: QuantCandidate[] =
+1904-    results.filter((c): c is QuantCandidate => c !== null);
+1905-
+1906-
+1907-  if (!candidates.length) throw new Error("No hubo datos históricos suficientes de IBKR para analizar el mercado");
+1908-
+1909-  // Los candidatos NO se ordenan mediante cálculos locales.
+1910-  // La IA recibe todos los candidatos y decide cuáles son mejores.
+1911-
+1912-  // ============================================================
+1913-  // SELECCION AUTONOMA DE LA IA
+1914-  // ============================================================
+1915-  // Todos los candidatos reales obtenidos de IBKR se entregan a la IA.
+1916-  //
+1917-  // La IA determina dinámicamente:
+1918-  // - qué probabilidad considera suficiente;
+1919-  // - cuántas oportunidades utilizar;
+1920-  // - qué capital asignar;
+1921-  // - qué riesgo asumir;
+1922-  // - qué oportunidades descartar.
+1923-  //
+1924-  // La IA recibe en sus instrucciones el criterio mínimo de probabilidad
+1925-  // y decide autónomamente qué nivel de convicción exigir en cada ciclo.
+1926-  // TypeScript no selecciona ni impone un umbral estratégico adicional.
+1927-  // ============================================================
+1928-
+1929-  // ============================================================
+1930-// ANALISIS ENTREGADO A LA IA
+1931-// ============================================================
+1932-// La aplicación no calcula ni filtra una probabilidad histórica.
+1933-// Todos los candidatos reales obtenidos desde IBKR se entregan
+1934-// directamente a los agentes de IA.
+1935-//
+1936-// La IA es responsable de:
+1937-// - análisis técnico
+1938-// - cálculos estadísticos
+1939-// - probabilidad
+1940-// - expectativa matemática
+1941-// - impacto de comisiones
+1942-// - selección de estrategia
+1943-// - decisión TRADE / NO_TRADE
+
+===== 3. FUNCIÓN aiResponse() Y SUS PROVIDERS =====
+    stopLossPct: 0,
+    takeProfitPct: 0,
+
+    // El apalancamiento NO se activa automáticamente.
+    // La IA debe justificar si resulta rentable y razonable.
+    maxLeverageRatio:
+      Number.isFinite(maxLeverageRatio) && maxLeverageRatio >= 1
+        ? maxLeverageRatio
+        : 1,
+
+    fractionalSharesEnabled: true,
+
+    // No se fuerza short selling.
+    allowShort: false,
+
+
+    commissionOpenUsd: OPEN_COMMISSION_USD,
+    commissionCloseUsd: CLOSE_COMMISSION_USD,
+
+    reason:
+      "Capital y poder de compra obtenidos de IBKR. La selección de posiciones, distribución del capital, gestión del riesgo y eventual apalancamiento son decisiones del agente IA basadas en las condiciones reales del mercado.",
+  };
+}
+
+async function openAIResponse(input: unknown): Promise<string> {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) throw new Error("Falta OPENAI_API_KEY");
+
+  const model = process.env.OPENAI_AGENT_MODEL || "gpt-5.1";
+
+  const response = await fetch(
+    "https://api.openai.com/v1/responses",
+    {
+      method: "POST",
+      headers: {
+        Authorization: Bearer ${apiKey},
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        store: false,
+        input: [
+          {
+            role: "system",
+            content: [
+              {
+                type: "input_text",
+                text: "Responde exactamente a la solicitud entregada. Cuando se solicite JSON, devuelve exclusivamente JSON válido.",
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: typeof input === "string" ? input : JSON.stringify(input),
+              },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(45_000),
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      OpenAI Responses API ${response.status}: ${(await response.text()).slice(0, 500)},
+    );
+  }
+
+  const data = await response.json() as {
+    output_text?: string;
+  };
+
+  const text = data.output_text?.trim();
+
+  if (!text) throw new Error("OpenAI no devolvió texto");
+
+  return text;
+}
+
+async function geminiResponse(input: unknown): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("Falta GEMINI_API_KEY");
+
+  const model = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+
+  const response = await fetch(
+    https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)},
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: typeof input === "string" ? input : JSON.stringify(input),
+              },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(45_000),
+    },
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+
+    logger.error(
+      {
+        provider: "gemini",
+        model,
+        status: response.status,
+        errorBody: errorText.slice(0, 1000),
+      },
+      "GEMINI_GENERATION_FAILED",
+    );
+
+    throw new Error(
+      Gemini API ${response.status}: ${errorText.slice(0, 500)},
+    );
+  }
+
+  const data = await response.json() as {
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{ text?: string }>;
+      };
+    }>;
+  };
+
+  const text = data.candidates?.[0]?.content?.parts
+    ?.map(part => part.text || "")
+    .join("")
+    .trim();
+
+  if (!text) throw new Error("Gemini no devolvió texto");
+
+  return text;
+}
+
+async function groqResponse(input: unknown): Promise<string> {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) throw new Error("Falta GROQ_API_KEY");
+
+  const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+
+  const response = await fetch(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: Bearer ${apiKey},
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        messages: [
+          {
+            role: "system",
+            content:
+              "Responde exactamente a la solicitud entregada. Cuando se solicite JSON, devuelve exclusivamente JSON válido.",
+          },
+          {
+            role: "user",
+            content:
+              typeof input === "string" ? input : JSON.stringify(input),
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(45_000),
+    },
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+
+    logger.error(
+      {
+        provider: "groq",
+        model,
+        status: response.status,
+        errorBody: errorText.slice(0, 1000),
+      },
+      "GROQ_GENERATION_FAILED",
+    );
+
+    throw new Error(
+      Groq API ${response.status}: ${errorText.slice(0, 500)},
+    );
+  }
+
+  const data = await response.json() as {
+    choices?: Array<{
+      message?: {
+        content?: string;
+      };
+    }>;
+  };
+
+  const text = data.choices?.[0]?.message?.content?.trim();
+
+  if (!text) throw new Error("Groq no devolvió texto");
+
+  return text;
+}
+
+async function aiResponse(input: unknown): Promise<string> {
+  // ============================================================
+  // FALLBACK ESCALONADO DE PROVEEDORES:
+  // OpenAI -> Gemini -> Groq
+  // ============================================================
+
+  const openAIKey = process.env.OPENAI_API_KEY;
+
+  if (openAIKey) {
+    try {
+      const text = await openAIResponse(input);
+
+      logger.info(
+        { provider: "openai" },
+        "AI response completed",
+      );
+
+      return text;
+    } catch (error) {
+      logger.warn(
+        { provider: "openai", err: error },
+        "OpenAI response failed; falling back to Gemini",
+      );
+    }
+  } else {
+    logger.warn(
+      { provider: "openai" },
+      "OPENAI_API_KEY no está configurada; usando Gemini",
+    );
+  }
+
+  const geminiKey = process.env.GEMINI_API_KEY;
+
+  if (geminiKey) {
+    try {
+      const text = await geminiResponse(input);
+
+      logger.info(
+        { provider: "gemini" },
+        "AI response completed",
+      );
+
+      return text;
+    } catch (error) {
+      logger.warn(
+        { provider: "gemini", err: error },
+        "Gemini response failed; falling back to Groq",
+      );
+    }
+  } else {
+    logger.warn(
+      { provider: "gemini" },
+      "GEMINI_API_KEY no está configurada; usando Groq",
+    );
+  }
+
+  const groqKey = process.env.GROQ_API_KEY;
+
+  if (groqKey) {
+    try {
+      const text = await groqResponse(input);
+
+      logger.info(
+        {
+          provider: "groq",
+          model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+        },
+        "AI response completed",
+      );
+
+      return text;
+    } catch (error) {
+      logger.error(
+        { provider: "groq", err: error },
+        "Groq response failed; no AI providers available",
+      );
+
+      throw error;
+    }
+  }
+
+  throw new Error(
+    "No hay proveedores de IA disponibles: OpenAI, Gemini y Groq",
+  );
+}
+
+
+/**
+ * PASO 3 DEL FLUJO AEGIS:
+
+===== 4. TODAS LAS LLAMADAS A startAgentLoop =====
+src/index.ts:27:  loadStrategyWeightsFromDB().then(() => startAgentLoop());
+src/lib/agent-engine.ts:978:export function startAgentLoop(): void {
+src/routes/agent.ts:84:  startAgentLoop();
+src/routes/agent.ts:286:        startAgentLoop();
+
+===== 5. TODAS LAS LLAMADAS A prepareAITradingPlan =====
+src/lib/agent-engine.ts:544:    const plan = await prepareAITradingPlan();
+src/lib/ai-trading-orchestrator.ts:1523:export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
+src/routes/agent.ts:246:      const plan = await prepareAITradingPlan();
+
+==================================================
+NO SE HA MODIFICADO NINGÚN ARCHIVO
+==================================================
+~/.../artifacts/api-server$ 
+
+Perfecto. Con esa auditoría ya se ve el problema principal: startAgentLoop() se está arrancando automáticamente desde src/index.ts, además de poder arrancarse desde /agent/start y desde el comando iniciar.
+
+Primero, pásame el contenido de src/index.ts y la función completa startAgentLoop() para revisar exactamente cómo evitar arranques duplicados.
+
+Ejecuta este comando:
+
+cd /home/runner/workspace/artifacts/api-server || exit 1
+
+echo "=================================================="
+echo "  REVISIÓN DE ARRANQUE AUTOMÁTICO Y LOOP"
+echo "=================================================="
+
+echo
+echo "===== src/index.ts COMPLETO ====="
+sed -n '1,180p' src/index.ts
+
+echo
+echo "===== startAgentLoop() Y CONTEXTO COMPLETO ====="
+grep -n -B 30 -A 220 \
+  'export function startAgentLoop' \
+  src/lib/agent-engine.ts
+
+echo
+echo "===== VARIABLES DEL LOOP Y POSIBLES GUARDAS ====="
+grep -n -E \
+  'loop|interval|isRunning|running|setInterval|setTimeout|startAgentLoop|agentLoop' \
+  src/lib/agent-engine.ts
+
+echo
+echo "===== FIN ====="
+
+No modifiques nada todavía. Envíame la salida completa y te preparo el comando exacto para corregir el arranque duplicado sin tocar el resto del sistema.

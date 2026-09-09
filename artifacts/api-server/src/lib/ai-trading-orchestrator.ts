@@ -1662,14 +1662,18 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
     "https://fraction-graduate-brewing.ngrok-free.dev",
   ).replace(/\/$/, "");
 
-  type AegisCompaniesResponse = {
+  type AegisUniverseResponse = {
     success?: boolean;
+    universe?: {
+      symbols?: unknown[];
+    };
+    symbols?: unknown[];
     companies?: unknown[];
     data?: unknown[];
   };
 
   const aegisResponse = await fetch(
-    `${aegisBridgeUrl}/api/companies`,
+    `${aegisBridgeUrl}/api/universe`,
     {
       headers: {
         Accept: "application/json",
@@ -1686,14 +1690,18 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   }
 
   const aegisData =
-    await aegisResponse.json() as AegisCompaniesResponse;
+    await aegisResponse.json() as AegisUniverseResponse;
 
   const rawCompanies =
-    Array.isArray(aegisData.companies)
-      ? aegisData.companies
-      : Array.isArray(aegisData.data)
-        ? aegisData.data
-        : [];
+    Array.isArray(aegisData.universe?.symbols)
+      ? aegisData.universe.symbols
+      : Array.isArray(aegisData.symbols)
+        ? aegisData.symbols
+        : Array.isArray(aegisData.companies)
+          ? aegisData.companies
+          : Array.isArray(aegisData.data)
+            ? aegisData.data
+            : [];
 
   const aegisUniverse = rawCompanies
     .map(company => {
@@ -1780,14 +1788,9 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
           // );
 
           const bridgeUrl = String(
-            process.env.AEGIS_BRIDGE_URL || "",
+            process.env.AEGIS_BRIDGE_URL ||
+            "https://fraction-graduate-brewing.ngrok-free.dev",
           ).replace(/\/+$/, "");
-
-          if (!bridgeUrl) {
-            throw new Error(
-              "Falta configurar AEGIS_BRIDGE_URL para conectar con AEGIS Bridge",
-            );
-          }
 
           const symbol = String(contract.symbol || "").toUpperCase();
 

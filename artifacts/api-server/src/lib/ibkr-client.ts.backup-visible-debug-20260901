@@ -60,6 +60,12 @@ export interface IBKRMarketData {
   changePct: number;
 }
 
+export interface IBKRScannerContract {
+  conid: number;
+  symbol: string;
+  description: string;
+}
+
 export interface IBKRHistoricalBar {
   t: number;
   o: number;
@@ -291,7 +297,7 @@ export class IBKRClient {
     return res.json() as Promise<T>;
   }
 
-  /** Check IBKR brokerage authentication using the current session cookie. */
+  /** Check IBKR authentication without requiring a brokerage API cookie first */
   async checkAuthStatus(): Promise<{
     authenticated: boolean;
     competing: boolean;
@@ -299,28 +305,15 @@ export class IBKRClient {
     connected?: boolean;
     established?: boolean;
   }> {
+    const url = `${this.baseUrl}/iserver/auth/status`;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
+
     try {
-      const session = await this.ensureSession();
-
-      if (!session) {
-        return {
-          authenticated: false,
-          competing: false,
-          connected: false,
-          established: false,
-          message: "No hay una sesión de brokerage IBKR disponible",
-        };
-      }
-
-      const url = `${this.baseUrl}/iserver/auth/status`;
-      const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
-
       const res = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "User-Agent": "AEGIS-TradingAgent/1.0",
-          Cookie: `api=${session}`,
         },
         body: "{}",
         signal: AbortSignal.timeout(12_000),
@@ -329,8 +322,6 @@ export class IBKRClient {
       });
 
       if (res.status === 401) {
-        this.session = null;
-
         return {
           authenticated: false,
           competing: false,
@@ -342,7 +333,6 @@ export class IBKRClient {
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-
         return {
           authenticated: false,
           competing: false,
@@ -383,124 +373,35 @@ export class IBKRClient {
   /**
    * Initialize the IBKR brokerage session.
    *
-   * IBKR requires an active Client Portal Gateway session first.
-   * We therefore obtain the current `api=<session>` cookie and send it
-   * explicitly to /iserver/auth/ssodh/init.
+   * IBKR's current endpoint is /iserver/auth/ssodh/init.
+   * The old /iserver/reauthenticate endpoint is not used.
    */
   async reauthenticate(): Promise<boolean> {
+    const url = `${this.baseUrl}/iserver/auth/ssodh/init`;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
+
     try {
-      const session = await this.ensureSession();
-
-      if (!session) {
-        logger.warn(
-          "Cannot initialize IBKR brokerage session: no Gateway session available",
-        );
-        return false;
-      }
-
-      const url = `${this.baseUrl}/iserver/auth/ssodh/init`;
-      const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
-
       const res = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "User-Agent": "AEGIS-TradingAgent/1.0",
-          Cookie: `api=${session}`,
         },
         body: JSON.stringify({
           publish: true,
-          compete: true,
+          compete: false,
         }),
         signal: AbortSignal.timeout(12_000),
         // @ts-expect-error node/https agent compatibility
         agent: isLocal ? localAgent : undefined,
       });
 
-      if (res.status === 401) {
-        logger.warn(
-          "IBKR brokerage initialization returned 401; refreshing Gateway session",
-        );
-
-        this.session = null;
-
-        const refreshedSession = await this.refreshSession();
-
-        if (!refreshedSession) {
-          return false;
-        }
-
-        const retryRes = await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "User-Agent": "AEGIS-TradingAgent/1.0",
-            Cookie: `api=${refreshedSession}`,
-          },
-          body: JSON.stringify({
-            publish: true,
-            compete: true,
-          }),
-          signal: AbortSignal.timeout(12_000),
-          // @ts-expect-error node/https agent compatibility
-          agent: isLocal ? localAgent : undefined,
-        });
-
-        if (!retryRes.ok) {
-          const text = await retryRes.text().catch(() => "");
-
-          logger.warn(
-            {
-              status: retryRes.status,
-              text,
-            },
-            "IBKR brokerage session initialization retry failed",
-          );
-
-          return false;
-        }
-
-        const retryData = await retryRes.json() as {
-          authenticated?: boolean;
-          competing?: boolean;
-          connected?: boolean;
-          established?: boolean;
-          message?: string;
-        };
-
-        if (retryData.authenticated === true) {
-          logger.info(
-            {
-              authenticated: retryData.authenticated,
-              established: retryData.established,
-              connected: retryData.connected,
-              competing: retryData.competing,
-            },
-            "IBKR brokerage session authenticated after session refresh",
-          );
-
-          return true;
-        }
-
-        logger.warn(
-          { data: retryData },
-          "IBKR brokerage session remains unauthenticated after retry",
-        );
-
-        return false;
-      }
-
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-
         logger.warn(
-          {
-            status: res.status,
-            text,
-          },
+          { status: res.status, text },
           "IBKR brokerage session initialization failed",
         );
-
         return false;
       }
 
@@ -512,33 +413,26 @@ export class IBKRClient {
         message?: string;
       };
 
-      logger.info(
-        {
-          authenticated: data.authenticated,
-          established: data.established,
-          connected: data.connected,
-          competing: data.competing,
-          message: data.message,
-        },
-        "IBKR brokerage session initialization response",
-      );
-
       if (data.authenticated === true) {
+        logger.info(
+          {
+            authenticated: data.authenticated,
+            established: data.established,
+            connected: data.connected,
+            competing: data.competing,
+          },
+          "IBKR brokerage session authenticated",
+        );
         return true;
       }
 
-      logger.warn(
-        { data },
-        "IBKR brokerage session is not authenticated",
-      );
-
+      logger.warn({ data }, "IBKR brokerage session is not authenticated");
       return false;
     } catch (err) {
       logger.warn(
         { err },
         "IBKR brokerage session initialization failed",
       );
-
       return false;
     }
   }
@@ -592,6 +486,101 @@ export class IBKRClient {
    * Search for a contract by ticker symbol.
    * Returns the conid (contract ID) needed for trading.
    */
+  /**
+   * Discover market candidates dynamically through the IBKR Market Scanner.
+   *
+   * No fixed symbol universe is used here.
+   * IBKR decides which contracts belong to the requested scan.
+   */
+  async runMarketScanner(params: {
+    instrument: string;
+    location: string;
+    type: string;
+    filter?: Array<{ code: string; value: string | number }>;
+  }): Promise<IBKRScannerContract[]> {
+    const response = await this.request<unknown>(
+      "/iserver/scanner/run",
+      "POST",
+      {
+        instrument: params.instrument,
+        location: params.location,
+        type: params.type,
+        filter: params.filter ?? [],
+      },
+    );
+
+    const rows = Array.isArray(response)
+      ? response
+      : (
+          response &&
+          typeof response === "object" &&
+          Array.isArray((response as { contracts?: unknown[] }).contracts)
+            ? (response as { contracts: unknown[] }).contracts
+            : []
+        );
+
+    const contracts: IBKRScannerContract[] = rows
+      .map((item: unknown): IBKRScannerContract | null => {
+        if (!item || typeof item !== "object") return null;
+
+        const row = item as Record<string, unknown>;
+
+        const rawConid =
+          row.conid ??
+          row.contractId ??
+          row.contract_id;
+
+        const rawSymbol =
+          row.symbol ??
+          row.ticker;
+
+        const conid = Number(rawConid);
+        const symbol =
+          typeof rawSymbol === "string"
+            ? rawSymbol.trim()
+            : "";
+
+        if (!Number.isFinite(conid) || conid <= 0 || !symbol) {
+          return null;
+        }
+
+        const rawDescription =
+          row.description ??
+          row.contractDesc ??
+          row.companyName ??
+          symbol;
+
+        return {
+          conid,
+          symbol,
+          description:
+            typeof rawDescription === "string"
+              ? rawDescription
+              : symbol,
+        };
+      })
+      .filter(
+        (item): item is IBKRScannerContract =>
+          item !== null,
+      );
+
+    logger.info(
+      {
+        instrument: params.instrument,
+        location: params.location,
+        type: params.type,
+        discovered: contracts.length,
+        symbols: contracts.slice(0, 20).map(c => ({
+          symbol: c.symbol,
+          conid: c.conid,
+        })),
+      },
+      "IBKR market scanner completed",
+    );
+
+    return contracts;
+  }
+
   async searchContract(symbol: string): Promise<{ conid: number; description: string } | null> {
     try {
       const data = await this.request<Array<{ conid: number; description: string; companyName: string }>>(
