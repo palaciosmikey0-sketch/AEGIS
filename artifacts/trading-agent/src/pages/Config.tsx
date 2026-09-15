@@ -13,7 +13,10 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { CheckCircle, XCircle, Zap, Shield, AlertTriangle, Info, ExternalLink, Monitor } from "lucide-react";
+import { CheckCircle, XCircle, Zap, Shield, AlertTriangle, Info, ExternalLink, Monitor, Bot } from "lucide-react";
+
+type AISlotStatus = "configured" | "not_configured" | "temporarily_unavailable";
+type AISlot = { provider: "openai" | "gemini" | "groq"; slot: 1 | 2; status: AISlotStatus };
 
 export default function Config() {
   const qc = useQueryClient();
@@ -39,6 +42,7 @@ export default function Config() {
   });
   const [testResult, setTestResult] = useState<{ success: boolean; message: string; latencyMs?: number } | null>(null);
   const [showLiveGuide, setShowLiveGuide] = useState(false);
+  const [aiSlots, setAISlots] = useState<AISlot[]>([]);
 
   useEffect(() => {
     if (ibkr) setIbkrForm({ gatewayUrl: ibkr.gatewayUrl, accountId: ibkr.accountId, mode: ibkr.mode as "paper" | "live" });
@@ -59,6 +63,27 @@ export default function Config() {
       trailingStopPct: risk.trailingStopPct ?? 2,
     });
   }, [risk]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadAISlotStatus = async () => {
+      try {
+        const response = await fetch("/api/ai/providers/status");
+        if (!response.ok) return;
+        const data = await response.json() as { slots?: AISlot[] };
+        if (!cancelled) setAISlots(data.slots ?? []);
+      } catch {
+        // The status card remains neutral if the API is temporarily unavailable.
+      }
+    };
+
+    void loadAISlotStatus();
+    const timer = window.setInterval(loadAISlotStatus, 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   function handleSaveIBKR() {
     updateIBKR.mutate(
@@ -258,6 +283,50 @@ export default function Config() {
               </div>
             </>
           )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Bot className="h-5 w-5" />
+            Agentes IA y espacios seguros
+            <Badge className="ml-2 bg-teal-500/15 text-teal-400 border-teal-500/30">SOLO BACKEND</Badge>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground">
+            Las keys permanecen en Secrets y nunca se muestran aquí. Cada agente usa únicamente los espacios disponibles; una key temporalmente no disponible queda en pausa antes de probarla otra vez.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {(["openai", "gemini", "groq"] as const).map(provider => (
+              <div key={provider} className="rounded-md border border-border/60 p-3">
+                <p className="text-sm font-medium capitalize mb-2">{provider}</p>
+                <div className="space-y-2">
+                  {[1, 2].map(slotNumber => {
+                    const slot = aiSlots.find(item => item.provider === provider && item.slot === slotNumber);
+                    const status = slot?.status ?? "not_configured";
+                    const label = status === "configured"
+                      ? "Disponible"
+                      : status === "temporarily_unavailable"
+                        ? "En pausa temporal"
+                        : "No configurada";
+                    const color = status === "configured"
+                      ? "text-emerald-400"
+                      : status === "temporarily_unavailable"
+                        ? "text-amber-400"
+                        : "text-muted-foreground";
+                    return (
+                      <div key={slotNumber} className="flex items-center justify-between text-xs">
+                        <span className="text-muted-foreground">Espacio {slotNumber}</span>
+                        <span className={color}>{label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
         </CardContent>
       </Card>
 

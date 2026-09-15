@@ -7,6 +7,8 @@ import strategiesRouter from "./strategies";
 import configRouter from "./config";
 import watchlistRouter from "./watchlist";
 import performanceRouter from "./performance";
+import marketSyncRouter from "./market-sync";
+import aiRouter from "./ai";
 
 const router: IRouter = Router();
 
@@ -18,5 +20,7 @@ router.use(strategiesRouter);
 router.use(configRouter);
 router.use(watchlistRouter);
 router.use(performanceRouter);
+router.use(marketSyncRouter);
+router.use(aiRouter);
 
 export default router;

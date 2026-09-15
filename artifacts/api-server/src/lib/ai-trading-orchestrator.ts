@@ -3,6 +3,12 @@ import { eq } from "drizzle-orm";
 import { IBKRClient, type IBKRHistoricalBar } from "./ibkr-client";
 import { logger } from "./logger";
 import { addLog } from "./agent-engine";
+import {
+  getAIProviderKeys,
+  markAIProviderKeyAvailable,
+  markAIProviderKeyUnavailable,
+  type AIProvider,
+} from "./ai-provider-pool";
 export const OPEN_COMMISSION_USD = 0.35;
 export const CLOSE_COMMISSION_USD = 0.35;
 export const ROUND_TRIP_COMMISSION_USD = OPEN_COMMISSION_USD + CLOSE_COMMISSION_USD;
@@ -157,10 +163,7 @@ function buildDynamicRiskPlan(
   };
 }
 
-async function openAIResponse(input: unknown): Promise<string> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error("Falta OPENAI_API_KEY");
-
+async function openAIResponse(input: unknown, apiKey: string): Promise<string> {
   const model = process.env.OPENAI_AGENT_MODEL || "gpt-5.1";
 
   const response = await fetch(
@@ -216,10 +219,7 @@ async function openAIResponse(input: unknown): Promise<string> {
   return text;
 }
 
-async function geminiResponse(input: unknown): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("Falta GEMINI_API_KEY");
-
+async function geminiResponse(input: unknown, apiKey: string): Promise<string> {
   const model = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
 
   const response = await fetch(
@@ -278,10 +278,7 @@ async function geminiResponse(input: unknown): Promise<string> {
   return text;
 }
 
-async function groqResponse(input: unknown): Promise<string> {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error("Falta GROQ_API_KEY");
-
+async function groqResponse(input: unknown, apiKey: string): Promise<string> {
   const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
   const response = await fetch(
@@ -346,89 +343,47 @@ async function groqResponse(input: unknown): Promise<string> {
 }
 
 async function aiResponse(input: unknown): Promise<string> {
-  // ============================================================
-  // FALLBACK ESCALONADO DE PROVEEDORES:
-  // OpenAI -> Gemini -> Groq
-  // ============================================================
+  const providerOrder: AIProvider[] = ["openai", "gemini", "groq"];
+  let lastError: unknown = null;
 
-  const openAIKey = process.env.OPENAI_API_KEY;
+  for (const provider of providerOrder) {
+    const slots = getAIProviderKeys(provider);
 
-  if (openAIKey) {
-    try {
-      const text = await openAIResponse(input);
-
-      logger.info(
-        { provider: "openai" },
-        "AI response completed",
-      );
-
-      return text;
-    } catch (error) {
-      logger.warn(
-        { provider: "openai", err: error },
-        "OpenAI response failed; falling back to Gemini",
-      );
+    if (slots.length === 0) {
+      logger.warn({ provider }, "AI provider has no configured key slots");
+      continue;
     }
-  } else {
-    logger.warn(
-      { provider: "openai" },
-      "OPENAI_API_KEY no está configurada; usando Gemini",
-    );
-  }
 
-  const geminiKey = process.env.GEMINI_API_KEY;
+    for (const slot of slots) {
+      try {
+        const text =
+          provider === "openai"
+            ? await openAIResponse(input, slot.key)
+            : provider === "gemini"
+              ? await geminiResponse(input, slot.key)
+              : await groqResponse(input, slot.key);
 
-  if (geminiKey) {
-    try {
-      const text = await geminiResponse(input);
+        logger.info(
+          { provider, slot: slot.envKey },
+          "AI response completed",
+        );
+        markAIProviderKeyAvailable(slot.envKey);
 
-      logger.info(
-        { provider: "gemini" },
-        "AI response completed",
-      );
-
-      return text;
-    } catch (error) {
-      logger.warn(
-        { provider: "gemini", err: error },
-        "Gemini response failed; falling back to Groq",
-      );
-    }
-  } else {
-    logger.warn(
-      { provider: "gemini" },
-      "GEMINI_API_KEY no está configurada; usando Groq",
-    );
-  }
-
-  const groqKey = process.env.GROQ_API_KEY;
-
-  if (groqKey) {
-    try {
-      const text = await groqResponse(input);
-
-      logger.info(
-        {
-          provider: "groq",
-          model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
-        },
-        "AI response completed",
-      );
-
-      return text;
-    } catch (error) {
-      logger.error(
-        { provider: "groq", err: error },
-        "Groq response failed; no AI providers available",
-      );
-
-      throw error;
+        return text;
+      } catch (error) {
+        lastError = error;
+        markAIProviderKeyUnavailable(slot.envKey);
+        logger.warn(
+          { provider, slot: slot.envKey, err: error },
+          "AI key slot unavailable; trying the next configured slot",
+        );
+      }
     }
   }
 
-  throw new Error(
-    "No hay proveedores de IA disponibles: OpenAI, Gemini y Groq",
-  );
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("No hay proveedores de IA disponibles con créditos.");
 }
 
 

@@ -9,6 +9,7 @@ import {
   StopAgentResponse,
   PauseAgentResponse,
   GetAgentLogsResponse,
+  GetAgentSignalsResponse,
   SendCommandBody,
   SendCommandResponse,
   GetAgentLogsQueryParams,
@@ -132,15 +133,88 @@ router.get("/agent/logs", async (req, res): Promise<void> => {
     .limit(limit)
     .offset(offset);
 
+  const supportedCategories = new Set([
+    "agent",
+    "order",
+    "strategy",
+    "risk",
+    "ibkr",
+    "command",
+  ]);
+
   res.json(GetAgentLogsResponse.parse(logs.map(l => ({
     id: l.id,
     timestamp: l.timestamp.toISOString(),
     level: l.level,
     message: l.message,
-    category: l.category,
+    category: supportedCategories.has(l.category) ? l.category : "agent",
     symbol: l.symbol,
     details: l.details,
   }))));
+});
+
+router.get("/agent/signals", async (_req, res): Promise<void> => {
+  const logs = await db
+    .select()
+    .from(agentLogsTable)
+    .where(eq(agentLogsTable.category, "signal"))
+    .orderBy(desc(agentLogsTable.timestamp))
+    .limit(50);
+
+  const signals = logs.flatMap((log) => {
+    const details =
+      log.details && typeof log.details === "object"
+        ? log.details as Record<string, unknown>
+        : {};
+    const positions = Array.isArray(details.positions)
+      ? details.positions
+      : [];
+    const position =
+      positions[0] && typeof positions[0] === "object"
+        ? positions[0] as Record<string, unknown>
+        : {};
+    const symbol = String(log.symbol || position.symbol || "").toUpperCase();
+
+    if (!symbol) return [];
+
+    const decision = String(position.side || details.decision || "").toLowerCase();
+    const type =
+      decision === "sell" || decision === "short"
+        ? "sell"
+        : decision === "buy" || decision === "long"
+          ? "buy"
+          : "hold";
+
+    return [{
+      id: log.id,
+      symbol,
+      type,
+      strength: Number(position.strength || 0),
+      confidence: Number(position.confidence || 0),
+      timestamp: log.timestamp.toISOString(),
+      price: Number(position.entryPrice || position.price || 0),
+      indicators: {
+        rsi: null,
+        macd: null,
+        macdSignal: null,
+        macdHistogram: null,
+        ema20: null,
+        ema50: null,
+        sma200: null,
+        bollingerUpper: null,
+        bollingerMiddle: null,
+        bollingerLower: null,
+        atr: null,
+        volume: null,
+      },
+      reason: log.message,
+      strategyId: typeof position.strategyId === "string"
+        ? position.strategyId
+        : null,
+    }];
+  });
+
+  res.json(GetAgentSignalsResponse.parse(signals));
 });
 
 router.post("/agent/command", async (req, res): Promise<void> => {

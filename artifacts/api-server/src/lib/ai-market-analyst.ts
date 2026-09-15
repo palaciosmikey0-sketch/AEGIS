@@ -1,4 +1,9 @@
 import { logger } from "./logger";
+import {
+  getAIProviderKeySlots,
+  markAIProviderKeyAvailable,
+  markAIProviderKeyUnavailable,
+} from "./ai-provider-pool";
 
 export interface AIMarketAssessment {
   score: number;
@@ -295,6 +300,57 @@ async function analyzeWithGemini(
   return parseAssessment(text);
 }
 
+async function analyzeWithGroq(
+  symbol: string,
+  context: MarketContext,
+  apiKey: string,
+): Promise<AIMarketAssessment> {
+  const response = await fetch(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+        messages: [
+          {
+            role: "system",
+            content:
+              "Analiza los datos cuantitativos entregados y responde exclusivamente JSON válido.",
+          },
+          {
+            role: "user",
+            content: buildPrompt(symbol, context),
+          },
+        ],
+        temperature: 0.1,
+        response_format: { type: "json_object" },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `Groq API ${response.status}: ${(await response.text()).slice(0, 500)}`,
+    );
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const text = data.choices?.[0]?.message?.content?.trim();
+
+  if (!text) {
+    throw new Error("Groq no devolvió texto");
+  }
+
+  return parseAssessment(text);
+}
+
 export async function analyzeMarketWithAI(
   symbol: string,
   context: MarketContext,
@@ -315,55 +371,14 @@ export async function analyzeMarketWithAI(
   }
 
   const request = (async () => {
-    const geminiKey =
-      process.env.GEMINI_API_KEY;
-
-    const openAIKey =
-      process.env.OPENAI_API_KEY;
-
-    /*
-     * PRIORIDAD 1: OPENAI
-     */
-    if (openAIKey) {
+    for (const slot of getAIProviderKeySlots()) {
       try {
         const value =
-          await analyzeWithOpenAI(
-            symbol,
-            context,
-            openAIKey,
-          );
-
-        assessmentCache.set(symbol, {
-          expiresAt:
-            Date.now() + CACHE_TTL_MS,
-          value,
-        });
-
-        logger.info(
-          { symbol },
-          "AI market assessment completed with OpenAI",
-        );
-
-        return value;
-      } catch (error) {
-        logger.warn(
-          { err: error, symbol },
-          "OpenAI market assessment failed; trying Gemini",
-        );
-      }
-    }
-
-    /*
-     * PRIORIDAD 2: GEMINI
-     */
-    if (geminiKey) {
-      try {
-        const value =
-          await analyzeWithGemini(
-            symbol,
-            context,
-            geminiKey,
-          );
+          slot.provider === "openai"
+            ? await analyzeWithOpenAI(symbol, context, slot.key)
+            : slot.provider === "gemini"
+              ? await analyzeWithGemini(symbol, context, slot.key)
+              : await analyzeWithGroq(symbol, context, slot.key);
 
         assessmentCache.set(symbol, {
           expiresAt: Date.now() + CACHE_TTL_MS,
@@ -371,89 +386,22 @@ export async function analyzeMarketWithAI(
         });
 
         logger.info(
-          { symbol },
-          "AI market assessment completed with Gemini",
+          { symbol, provider: slot.provider, slot: slot.envKey },
+          "AI market assessment completed",
         );
+        markAIProviderKeyAvailable(slot.envKey);
 
         return value;
       } catch (error) {
+        markAIProviderKeyUnavailable(slot.envKey);
         logger.warn(
-          { err: error, symbol },
-          "Gemini market assessment failed; trying Groq",
+          { err: error, symbol, provider: slot.provider, slot: slot.envKey },
+          "AI market assessment key slot unavailable; trying the next slot",
         );
       }
     }
 
-    /*
-     * PRIORIDAD 3: GROQ
-     */
-    const groqKey = process.env.GROQ_API_KEY;
-
-    if (groqKey) {
-      try {
-        const response = await fetch(
-          "https://api.groq.com/openai/v1/chat/completions",
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${groqKey}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-              messages: [
-                {
-                  role: "system",
-                  content: "Analiza los datos cuantitativos entregados y responde exclusivamente JSON válido.",
-                },
-                {
-                  role: "user",
-                  content: buildPrompt(symbol, context),
-                },
-              ],
-              temperature: 0.1,
-              response_format: { type: "json_object" },
-            }),
-            signal: AbortSignal.timeout(15_000),
-          },
-        );
-
-        if (!response.ok) {
-          throw new Error(`Groq API ${response.status}: ${(await response.text()).slice(0, 500)}`);
-        }
-
-        const data = (await response.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-
-        const text = data.choices?.[0]?.message?.content?.trim();
-
-        if (!text) {
-          throw new Error("Groq no devolvió texto");
-        }
-
-        const value = parseAssessment(text);
-
-        assessmentCache.set(symbol, {
-          expiresAt: Date.now() + CACHE_TTL_MS,
-          value,
-        });
-
-        logger.info(
-          { symbol },
-          "AI market assessment completed with Groq",
-        );
-
-        return value;
-      } catch (error) {
-        logger.error(
-          { err: error, symbol },
-          "Groq market assessment failed",
-        );
-      }
-    }
-
-    console.error("NINGUNO DE LOS AGENTES TIENE CREDITOS DISPONIBLES");
+    logger.warn({ symbol }, "No configured AI key slot has available credits");
 
     return neutralAssessment(
       "Ninguno de los agentes LLM tiene créditos disponibles",

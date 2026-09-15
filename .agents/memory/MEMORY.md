@@ -1,3 +1,4 @@
 - [Strategy weights persistence](strategy-weights-persistence.md) — adaptive weights are DB-persisted (strategyWeightsTable); loaded on startup via loadStrategyWeightsFromDB() before startAgentLoop()
 - [IBKR live trading requirement](ibkr-live-trading.md) — app runs in cloud; IBKR gateway runs locally; ngrok tunnel or same-VPS deploy required for live mode connection
 - [AI provider guardrails](ai-provider-guardrails.md) — AI is advisory-only; unavailable credentials/credits produce neutral analysis with cooldown, never repeated order-capable calls
+- [Autonomous market synchronization](autonomous-market-sync.md) — market refresh runs server-side through the bridge and records safe status without depending on the dashboard
