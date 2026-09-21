@@ -1,8 +1,8 @@
 import { logger } from "./logger";
 import {
-  getAIProviderKeySlots,
-  markAIProviderKeyAvailable,
-  markAIProviderKeyUnavailable,
+  getAI2ProviderKeySlots,
+  markAI2ProviderKeyAvailable,
+  markAI2ProviderKeyUnavailable,
 } from "./ai-provider-pool";
 
 export interface AIMarketAssessment {
@@ -371,7 +371,7 @@ export async function analyzeMarketWithAI(
   }
 
   const request = (async () => {
-    for (const slot of getAIProviderKeySlots()) {
+    for (const slot of getAI2ProviderKeySlots()) {
       try {
         const value =
           slot.provider === "openai"
@@ -389,11 +389,11 @@ export async function analyzeMarketWithAI(
           { symbol, provider: slot.provider, slot: slot.envKey },
           "AI market assessment completed",
         );
-        markAIProviderKeyAvailable(slot.envKey);
+        markAI2ProviderKeyAvailable(slot.envKey);
 
         return value;
       } catch (error) {
-        markAIProviderKeyUnavailable(slot.envKey);
+        markAI2ProviderKeyUnavailable(slot.envKey);
         logger.warn(
           { err: error, symbol, provider: slot.provider, slot: slot.envKey },
           "AI market assessment key slot unavailable; trying the next slot",

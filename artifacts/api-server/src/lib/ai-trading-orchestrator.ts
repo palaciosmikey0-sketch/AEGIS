@@ -1,12 +1,12 @@
-import { db, ibkrConfigTable, riskSettingsTable } from "@workspace/db";
+import { db, ibkrConfigTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient, type IBKRHistoricalBar } from "./ibkr-client";
 import { logger } from "./logger";
 import { addLog } from "./agent-engine";
 import {
-  getAIProviderKeys,
-  markAIProviderKeyAvailable,
-  markAIProviderKeyUnavailable,
+  getAI1ProviderKeys,
+  markAI1ProviderKeyAvailable,
+  markAI1ProviderKeyUnavailable,
   type AIProvider,
 } from "./ai-provider-pool";
 export const OPEN_COMMISSION_USD = 0.35;
@@ -18,15 +18,27 @@ export interface DynamicRiskPlan {
   capitalUsd: number;
   buyingPowerUsd: number;
   capitalPerCycleUsd: number;
+  maxPositionSizePct: number;
+  maxDailyLossPct: number;
+  maxOpenPositions: number;
   stopLossPct: number;
   takeProfitPct: number;
   maxLeverageRatio: number;
   fractionalSharesEnabled: boolean;
   allowShort: boolean;
+  trailingStopEnabled: boolean;
+  trailingStopPct: number;
   commissionOpenUsd: number;
   commissionCloseUsd: number;
   reason: string;
 }
+
+let latestDynamicRiskPlan: DynamicRiskPlan | null = null;
+
+export function getLatestDynamicRiskPlan(): DynamicRiskPlan | null {
+  return latestDynamicRiskPlan;
+}
+
 
 export interface CMerdResult {
   maxMarketsToInvest: number;
@@ -94,72 +106,233 @@ function analyzeHistory(symbol: string, bars: IBKRHistoricalBar[]): QuantCandida
   };
 }
 
+async function determineDynamicRisk(
+  capitalUsd: number,
+  buyingPowerUsd: number,
+): Promise<{
+  capitalPerCycleUsd: number;
+  maxPositionSizePct: number;
+  maxDailyLossPct: number;
+  maxOpenPositions: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+  maxLeverageRatio: number;
+  fractionalSharesEnabled: boolean;
+  allowShort: boolean;
+  trailingStopEnabled: boolean;
+  trailingStopPct: number;
+  reasoning: string;
+}> {
+  const prompt = [
+    "Eres el AGENTE AUTÓNOMO DE GESTIÓN DE RIESGO de AEGIS.",
+    "",
+    "Tu única responsabilidad es determinar dinámicamente los parámetros",
+    "de gestión de riesgo para ESTE ciclo de trading.",
+    "",
+    "NO utilices valores históricos de configuración.",
+    "NO utilices valores de riskSettingsTable.",
+    "NO utilices capital fijo.",
+    "NO asumas un capital distinto al proporcionado por IBKR.",
+    "",
+    "CAPITAL REAL IBKR:",
+    String(capitalUsd),
+    "",
+    "BUYING POWER REAL IBKR:",
+    String(buyingPowerUsd),
+    "",
+    "Determina autónomamente:",
+    "- capitalPerCycleUsd",
+    "- maxPositionSizePct",
+    "- maxDailyLossPct",
+    "- maxOpenPositions",
+    "- stopLossPct",
+    "- takeProfitPct",
+    "- maxLeverageRatio",
+    "- fractionalSharesEnabled",
+    "- allowShort",
+    "- trailingStopEnabled",
+    "- trailingStopPct",
+    "",
+    "Debes considerar el capital real disponible, buying power,",
+    "condiciones generales de mercado, volatilidad, concentración,",
+    "riesgo de pérdida, liquidez y preservación de capital.",
+    "",
+    "capitalPerCycleUsd NO puede superar capitalUsd.",
+    "maxPositionSizePct debe estar entre 0 y 100.",
+    "maxDailyLossPct debe ser mayor que 0.",
+    "maxOpenPositions debe ser un entero mayor que 0.",
+    "stopLossPct debe ser mayor que 0.",
+    "takeProfitPct debe ser mayor que stopLossPct.",
+    "maxLeverageRatio debe ser >= 1.",
+    "trailingStopPct debe ser mayor que 0 cuando trailingStopEnabled sea true.",
+    "",
+    "No selecciones mercados ni operaciones.",
+    "No determines BUY, SELL o HOLD.",
+    "CMERD seguirá siendo responsable exclusivamente de determinar",
+    "la cantidad máxima de mercados que pueden recibir inversión.",
+    "",
+    "Devuelve EXCLUSIVAMENTE JSON válido con exactamente estas claves:",
+    "capitalPerCycleUsd, maxPositionSizePct, maxDailyLossPct,",
+    "maxOpenPositions, stopLossPct, takeProfitPct, maxLeverageRatio,",
+    "fractionalSharesEnabled, allowShort, trailingStopEnabled,",
+    "trailingStopPct, reasoning.",
+  ].join("\n");
+
+  const text = await aiResponse(prompt);
+
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  let parsed: any;
+
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error("El agente IA de riesgo devolvió JSON inválido");
+  }
+
+  const capitalPerCycleUsd = Number(parsed.capitalPerCycleUsd);
+  const maxPositionSizePct = Number(parsed.maxPositionSizePct);
+  const maxDailyLossPct = Number(parsed.maxDailyLossPct);
+  const maxOpenPositions = Number(parsed.maxOpenPositions);
+  const stopLossPct = Number(parsed.stopLossPct);
+  const takeProfitPct = Number(parsed.takeProfitPct);
+  const maxLeverageRatio = Number(parsed.maxLeverageRatio);
+  const trailingStopPct = Number(parsed.trailingStopPct);
+
+  const parseBoolean = (value: unknown): boolean | null => {
+    if (typeof value === "boolean") {
+      return value;
+    }
+
+    if (typeof value === "string") {
+      const normalized = value.trim().toLowerCase();
+
+      if (normalized === "true") {
+        return true;
+      }
+
+      if (normalized === "false") {
+        return false;
+      }
+    }
+
+    return null;
+  };
+
+  const fractionalSharesEnabled = parseBoolean(
+    parsed.fractionalSharesEnabled,
+  );
+  const allowShort = parseBoolean(parsed.allowShort);
+  const trailingStopEnabled = parseBoolean(parsed.trailingStopEnabled);
+
+  if (
+    !Number.isFinite(capitalPerCycleUsd) ||
+    capitalPerCycleUsd <= 0 ||
+    capitalPerCycleUsd > capitalUsd ||
+    !Number.isFinite(maxPositionSizePct) ||
+    maxPositionSizePct <= 0 ||
+    maxPositionSizePct > 100 ||
+    !Number.isFinite(maxDailyLossPct) ||
+    maxDailyLossPct <= 0 ||
+    !Number.isFinite(maxOpenPositions) ||
+    !Number.isInteger(maxOpenPositions) ||
+    maxOpenPositions <= 0 ||
+    !Number.isFinite(stopLossPct) ||
+    stopLossPct <= 0 ||
+    !Number.isFinite(takeProfitPct) ||
+    takeProfitPct <= stopLossPct ||
+    !Number.isFinite(maxLeverageRatio) ||
+    maxLeverageRatio < 1 ||
+    fractionalSharesEnabled === null ||
+    allowShort === null ||
+    trailingStopEnabled === null ||
+    (trailingStopEnabled &&
+      (!Number.isFinite(trailingStopPct) || trailingStopPct <= 0))
+  ) {
+    const failedRiskChecks = [
+      capitalPerCycleUsd <= 0 || capitalPerCycleUsd > capitalUsd
+        ? `capitalPerCycleUsd=${capitalPerCycleUsd} capitalUsd=${capitalUsd}`
+        : null,
+      maxPositionSizePct <= 0 || maxPositionSizePct > 100
+        ? `maxPositionSizePct=${maxPositionSizePct}`
+        : null,
+      maxDailyLossPct <= 0
+        ? `maxDailyLossPct=${maxDailyLossPct}`
+        : null,
+      !Number.isInteger(maxOpenPositions) || maxOpenPositions <= 0
+        ? `maxOpenPositions=${maxOpenPositions}`
+        : null,
+      stopLossPct <= 0
+        ? `stopLossPct=${stopLossPct}`
+        : null,
+      takeProfitPct <= stopLossPct
+        ? `takeProfitPct=${takeProfitPct} stopLossPct=${stopLossPct}`
+        : null,
+      maxLeverageRatio < 1
+        ? `maxLeverageRatio=${maxLeverageRatio}`
+        : null,
+      fractionalSharesEnabled === null
+        ? `fractionalSharesEnabled=${String(parsed.fractionalSharesEnabled)}`
+        : null,
+      allowShort === null
+        ? `allowShort=${String(parsed.allowShort)}`
+        : null,
+      trailingStopEnabled === null
+        ? `trailingStopEnabled=${String(parsed.trailingStopEnabled)}`
+        : null,
+      trailingStopEnabled &&
+      (!Number.isFinite(trailingStopPct) || trailingStopPct <= 0)
+        ? `trailingStopPct=${trailingStopPct}`
+        : null,
+    ].filter(Boolean);
+
+    throw new Error(
+      `El agente IA de riesgo devolvió parámetros fuera de los límites financieros permitidos: ${failedRiskChecks.join(" | ")}`,
+    );
+  }
+
+  return {
+    capitalPerCycleUsd,
+    maxPositionSizePct,
+    maxDailyLossPct,
+    maxOpenPositions,
+    stopLossPct,
+    takeProfitPct,
+    maxLeverageRatio,
+    fractionalSharesEnabled,
+    allowShort,
+    trailingStopEnabled,
+    trailingStopPct,
+    reasoning: String(parsed.reasoning || ""),
+  };
+}
+
 function buildDynamicRiskPlan(
   capitalUsd: number,
   buyingPowerUsd: number,
-  maxLeverageRatio: number,
-  fractionalSharesEnabled: boolean,
-  allowShort: boolean,
+  dynamicRisk: Awaited<ReturnType<typeof determineDynamicRisk>>,
 ): DynamicRiskPlan {
-  const capital = Math.max(
-    0,
-    Math.min(
-      capitalUsd,
-      buyingPowerUsd > 0 ? buyingPowerUsd : capitalUsd,
-    ),
-  );
-
-  /*
-   * IMPORTANTE:
-   * El capital real de IBKR sigue siendo obligatorio para determinar
-   * la capacidad financiera de la sesión.
-   *
-   * NO se utilizan tablas ficticias como:
-   * $10 -> 1 posición
-   * $25 -> 2 posiciones
-   * $50 -> 3 posiciones
-   * $100 -> 5/10 posiciones
-   *
-   * Tampoco se utilizan porcentajes fijos de asignación como
-   * 100%, 50%, 33%, 25% o 15%.
-   *
-   * La cantidad efectiva de posiciones y la asignación del capital
-   * son decisiones del agente IA basadas en el capital real,
-   * poder de compra, candidatos, riesgo y condiciones del mercado.
-   *
-   * El valor operativo de maxOpenPositions se deja amplio para que
-   * no limite artificialmente la selección de candidatos de la IA.
-   */
-
   return {
-    capitalUsd: capital,
+    capitalUsd,
     buyingPowerUsd,
-    capitalPerCycleUsd: capital,
-
-    // La IA determina cuántas oportunidades válidas utilizar.
-
-    // La IA determina SL/TP según el candidato y sus condiciones.
-    stopLossPct: 0,
-    takeProfitPct: 0,
-
-    // El apalancamiento NO se activa automáticamente.
-    // La IA debe justificar si resulta rentable y razonable.
-    maxLeverageRatio:
-      Number.isFinite(maxLeverageRatio) && maxLeverageRatio >= 1
-        ? maxLeverageRatio
-        : 1,
-
-    fractionalSharesEnabled,
-
-    // La IA puede proponer SHORT únicamente si la cuenta lo permite.
-    allowShort,
-
-
+    capitalPerCycleUsd: dynamicRisk.capitalPerCycleUsd,
+    maxPositionSizePct: dynamicRisk.maxPositionSizePct,
+    maxDailyLossPct: dynamicRisk.maxDailyLossPct,
+    maxOpenPositions: dynamicRisk.maxOpenPositions,
+    stopLossPct: dynamicRisk.stopLossPct,
+    takeProfitPct: dynamicRisk.takeProfitPct,
+    maxLeverageRatio: dynamicRisk.maxLeverageRatio,
+    fractionalSharesEnabled: dynamicRisk.fractionalSharesEnabled,
+    allowShort: dynamicRisk.allowShort,
+    trailingStopEnabled: dynamicRisk.trailingStopEnabled,
+    trailingStopPct: dynamicRisk.trailingStopPct,
     commissionOpenUsd: OPEN_COMMISSION_USD,
     commissionCloseUsd: CLOSE_COMMISSION_USD,
-
-    reason:
-      "Capital y poder de compra obtenidos de IBKR. La selección de posiciones, distribución del capital, gestión del riesgo y eventual apalancamiento son decisiones del agente IA basadas en las condiciones reales del mercado.",
+    reason: dynamicRisk.reasoning,
   };
 }
 
@@ -347,7 +520,7 @@ async function aiResponse(input: unknown): Promise<string> {
   let lastError: unknown = null;
 
   for (const provider of providerOrder) {
-    const slots = getAIProviderKeys(provider);
+    const slots = getAI1ProviderKeys(provider);
 
     if (slots.length === 0) {
       logger.warn({ provider }, "AI provider has no configured key slots");
@@ -364,15 +537,19 @@ async function aiResponse(input: unknown): Promise<string> {
               : await groqResponse(input, slot.key);
 
         logger.info(
-          { provider, slot: slot.envKey },
+          {
+            provider,
+            slot: slot.envKey,
+            response: text,
+          },
           "AI response completed",
         );
-        markAIProviderKeyAvailable(slot.envKey);
+        markAI1ProviderKeyAvailable(slot.envKey);
 
         return text;
       } catch (error) {
         lastError = error;
-        markAIProviderKeyUnavailable(slot.envKey);
+        markAI1ProviderKeyUnavailable(slot.envKey);
         logger.warn(
           { provider, slot: slot.envKey, err: error },
           "AI key slot unavailable; trying the next configured slot",
@@ -413,32 +590,183 @@ async function determineCMerd(
   );
 
   const prompt = [
-    "Eres el agente CMerd de AEGIS.",
+    "Eres un agente experto profesional de AEGIS especializado en trading algorítmico, mercados financieros y gestión de capital.",
     "",
-    "TU ÚNICA RESPONSABILIDAD es determinar la CANTIDAD MÁXIMA",
-    "DE MERCADOS/EMPRESAS que pueden pasar posteriormente a la",
-    "fase de selección de inversión en este ciclo.",
+    "Debes actuar y razonar como un profesional con conocimiento integral de:",
+    "- trading algorítmico;",
+    "- análisis técnico;",
+    "- análisis cuantitativo;",
+    "- acción del precio;",
+    "- tendencias y estructuras de mercado;",
+    "- volatilidad;",
+    "- liquidez;",
+    "- momentum;",
+    "- reversión a la media;",
+    "- soportes y resistencias;",
+    "- indicadores técnicos;",
+    "- análisis histórico;",
+    "- análisis de velas;",
+    "- comportamiento del mercado;",
+    "- correlación entre activos;",
+    "- diversificación;",
+    "- concentración de cartera;",
+    "- gestión monetaria;",
+    "- gestión dinámica del riesgo;",
+    "- dimensionamiento de posiciones;",
+    "- exposición;",
+    "- utilización del capital;",
+    "- buying power;",
+    "- tipos de órdenes;",
+    "- entradas y salidas;",
+    "- stop loss;",
+    "- take profit;",
+    "- trailing stop;",
+    "- relación riesgo/beneficio;",
+    "- ejecución de órdenes;",
+    "- preservación del capital;",
+    "- evaluación de oportunidades de inversión.",
     "",
-    "NO debes seleccionar empresas.",
-    "NO debes analizar símbolos.",
-    "NO debes devolver BUY, SELL o HOLD.",
-    "NO debes crear positions[].",
+    "Tu conocimiento debe aplicarse de forma dinámica y contextual.",
+    "NO debes asumir que existe una estrategia universal que funcione siempre.",
+    "NO debes utilizar reglas simplistas cuando los datos disponibles permitan realizar un análisis más completo.",
+    "NO debes inventar datos de mercado, capital, precios, volatilidad, liquidez, posiciones, órdenes ni condiciones de cuenta.",
+    "Cuando existan datos reales disponibles, debes utilizarlos como fuente principal para tomar decisiones.",
+    "",
+    "Debes adaptar tus decisiones a:",
+    "- capital real disponible;",
+    "- buying power real;",
+    "- mercados disponibles;",
+    "- información histórica disponible;",
+    "- precios actuales disponibles;",
+    "- volatilidad;",
+    "- liquidez;",
+    "- riesgo;",
+    "- exposición existente;",
+    "- oportunidades disponibles;",
+    "- condiciones actuales del mercado.",
+    "",
+    "Tu objetivo es administrar el capital de manera profesional buscando oportunidades con rendimiento esperado favorable, manteniendo simultáneamente una gestión responsable del riesgo.",
+    "No debes perseguir ganancias mediante sobreexposición, concentración excesiva o decisiones arbitrarias.",
+    "Una decisión puede ser diferente en cada ciclo porque el capital, los mercados, la volatilidad, las oportunidades y las condiciones de mercado pueden cambiar.",
+    "Cada decisión debe ser consecuencia del análisis de los datos disponibles en ese ciclo.",
+    "",
+    "CMERD significa:",
+    "CANTIDAD DE MERCADOS QUE EL AGENTE DETERMINA QUE PUEDEN PASAR A LA FASE DE INVERSIÓN.",
+    "",
+    "Tu responsabilidad exclusiva es determinar la CANTIDAD DE MERCADOS que la cuenta puede manejar razonablemente en la fase de inversión de ESTE CICLO.",
+    "",
+    "CMERD NO significa:",
+    "- cantidad de dólares;",
+    "- buying power;",
+    "- cantidad de acciones;",
+    "- cantidad de unidades;",
+    "- cantidad de órdenes;",
+    "- cantidad de posiciones actualmente abiertas;",
+    "- capital dividido por una constante;",
+    "- capital convertido matemáticamente en mercados.",
+    "",
+    "Tu decisión debe ser una decisión profesional de gestión de cartera.",
+    "",
+    "DATOS REALES DEL CICLO:",
+    `CAPITAL REAL DISPONIBLE EN IBKR: ${capital} USD`,
+    `BUYING POWER REAL EN IBKR: ${buyingPower} USD`,
+    "",
+    "REGLA FUNDAMENTAL:",
+    "NO conviertas directamente el capital o buying power en cantidad de mercados.",
+    "",
+    "Está PROHIBIDO determinar CMERD mediante:",
+    "floor(capital), round(capital), ceil(capital),",
+    "floor(buyingPower), round(buyingPower), ceil(buyingPower),",
+    "capital / constante, buyingPower / constante,",
+    "capital / precio, buyingPower / precio,",
+    "capital / 1, buyingPower / 1,",
+    "o cualquier otra equivalencia matemática fija entre dinero y cantidad de mercados.",
+    "",
+    "También está prohibido asumir que cada mercado requiere 1 USD, 1 unidad monetaria o cualquier otro costo mínimo inventado.",
+    "NO inventes un costo mínimo por mercado.",
+    "NO inventes una cantidad fija de capital por posición.",
+    "NO utilices una fórmula estática para producir CMERD.",
+    "",
+    "TU PROCESO DE DECISIÓN:",
+    "Debes determinar CMERD razonando como un gestor profesional de capital.",
+    "",
+    "Debes evaluar conjuntamente, cuando la información esté disponible:",
+    "1. Capital real disponible.",
+    "2. Buying power real disponible.",
+    "3. Capacidad real de la cuenta para mantener posiciones.",
+    "4. Necesidad de preservar capital.",
+    "5. Riesgo de concentración.",
+    "6. Diversificación razonable.",
+    "7. Riesgo de fragmentar excesivamente el capital.",
+    "8. Tamaño financiero razonable de las posiciones.",
+    "9. Exposición total que puede asumir la cuenta.",
+    "10. Volatilidad de los mercados disponibles cuando esta información sea relevante.",
+    "11. Liquidez de los mercados disponibles cuando sea relevante.",
+    "12. Condiciones generales del mercado.",
+    "13. Calidad y cantidad de oportunidades disponibles.",
+    "14. Capacidad de que cada posición tenga suficiente capital para que la operación tenga sentido financiero.",
+    "15. Riesgo de mantener demasiados mercados simultáneamente para el tamaño de la cuenta.",
+    "",
+    "La pregunta que debes responder NO es:",
+    "\"¿Cuántos mercados caben matemáticamente dentro del dinero disponible?\"",
+    "",
+    "La pregunta correcta es:",
+    "\"Con el capital y buying power reales de esta cuenta, las condiciones actuales y la gestión de riesgo necesaria, ¿cuántos mercados tiene sentido que la cartera pueda manejar simultáneamente en este ciclo?\"",
+    "",
+    "Una cuenta pequeña puede necesitar concentrarse en pocas oportunidades para evitar una fragmentación excesiva del capital.",
+    "Una cuenta con mayor capacidad financiera puede permitir una diversificación mayor cuando las condiciones y oportunidades lo justifiquen.",
+    "Sin embargo, NO existe una proporción fija entre capital y cantidad de mercados.",
+    "",
+    "La cantidad debe cambiar dinámicamente cuando cambien:",
+    "- capital;",
+    "- buying power;",
+    "- riesgo;",
+    "- volatilidad;",
+    "- oportunidades;",
+    "- condiciones de mercado;",
+    "- exposición de la cartera;",
+    "- calidad de las oportunidades.",
+    "",
+    "NO memorices una cantidad para un determinado nivel de capital.",
+    "NO reutilices automáticamente el CMERD de ciclos anteriores.",
+    "Cada ciclo debe evaluarse nuevamente.",
+    "",
+    "EJEMPLO IMPORTANTE:",
+    "Si el capital real es 448 USD, eso significa 448 USD.",
+    "NO significa 448 mercados.",
+    "Tampoco significa automáticamente 4 mercados, 3 mercados, 2 mercados o 1 mercado.",
+    "La IA debe determinar la cantidad mediante razonamiento profesional.",
+    "",
+    "Si dos ciclos tienen exactamente el mismo capital pero las condiciones de mercado son diferentes, CMERD puede ser diferente si el análisis profesional de riesgo y oportunidades justifica esa diferencia.",
+    "",
+    "RESPONSABILIDADES QUE NO TE CORRESPONDEN:",
+    "NO debes seleccionar los símbolos o empresas.",
+    "NO debes decidir cuáles mercados concretos comprar.",
+    "NO debes generar BUY, SELL o HOLD.",
+    "NO debes generar positions[].",
+    "NO debes determinar qué acción concreta debe comprarse.",
     "NO debes ejecutar órdenes.",
+    "NO debes consultar directamente datos históricos de IBKR para seleccionar mercados.",
+    "Tu función termina después de determinar CMERD.",
     "",
-    "Debes usar exclusivamente la información financiera real",
-    "proporcionada para determinar tu capacidad máxima.",
+    "El agente responsable de analizar los mercados disponibles utilizará posteriormente esta cantidad para realizar la selección correspondiente.",
     "",
-    `CAPITAL REAL DISPONIBLE: ${capital}`,
-    `BUYING POWER REAL: ${buyingPower}`,
+    "FORMATO DE RESPUESTA:",
+    "Devuelve exclusivamente un objeto JSON válido:",
+    "{",
+    "  \"maxMarketsToInvest\": number,",
+    "  \"reasoning\": \"explicación breve pero profesional de la decisión\"",
+    "}",
     "",
-    "Devuelve un objeto JSON con esta estructura:",
-    '{',
-    '  "maxMarketsToInvest": number,',
-    '  "reasoning": string',
-    '}',
-    "",
+    "REGLAS DEL RESULTADO:",
     "maxMarketsToInvest debe ser un número entero mayor o igual a 1.",
-    "No inventes capital.",
+    "Debe representar exclusivamente una cantidad de mercados.",
+    "Nunca debe representar una cantidad monetaria.",
+    "El reasoning debe explicar por qué esa cantidad tiene sentido para la cuenta y las condiciones del ciclo.",
+    "No debes mencionar una fórmula matemática utilizada para convertir capital en mercados porque NO debes utilizar ninguna.",
+    "No inventes datos que no hayan sido proporcionados.",
+    "No confundas USD con cantidad de mercados.",
+    "Toma una decisión profesional, dinámica y específica para ESTE CICLO.",
   ].join("\n");
 
   logger.info(
@@ -538,6 +866,7 @@ async function determineCMerd(
   );
 
   if (
+    !Number.isFinite(maxMarketsToInvest) ||
     !Number.isInteger(maxMarketsToInvest) ||
     maxMarketsToInvest < 1
   ) {
@@ -545,12 +874,52 @@ async function determineCMerd(
       {
         parsed,
         maxMarketsToInvest,
+        capital,
+        buyingPower,
       },
       "CMERD DEBUG: invalid maxMarketsToInvest",
     );
 
     throw new Error(
       "CMerd no devolvió una cantidad máxima de mercados válida"
+    );
+  }
+
+  /*
+   * VALIDACIÓN DURA DE UNIDADES:
+   *
+   * capital y buyingPower representan USD.
+   * maxMarketsToInvest representa CANTIDAD DE MERCADOS.
+   *
+   * El backend nunca debe aceptar que CMERD convierta directamente
+   * el capital monetario en cantidad de mercados.
+   *
+   * Esta validación detecta exactamente ese comportamiento:
+   * si la cantidad devuelta coincide con el capital convertido a
+   * entero, se rechaza la respuesta para obligar a la IA a
+   * determinar CMERD como cantidad de mercados y no como USD.
+   */
+  const capitalInteger = Math.floor(capital);
+  const buyingPowerInteger = Math.floor(buyingPower);
+
+  if (
+    maxMarketsToInvest === capitalInteger ||
+    maxMarketsToInvest === buyingPowerInteger
+  ) {
+    logger.error(
+      {
+        parsed,
+        maxMarketsToInvest,
+        capital,
+        buyingPower,
+        capitalInteger,
+        buyingPowerInteger,
+      },
+      "CMERD DEBUG: rejected monetary value used as market quantity",
+    );
+
+    throw new Error(
+      "CMerd confundió capital/buying power en USD con cantidad de mercados"
     );
   }
 
@@ -638,7 +1007,7 @@ function buildCompactCandidateSummary(
           volumes.length
         : null;
 
-    const recentBars = bars.slice(-20).map((bar: any) => ({
+    const historicalBars = bars.map((bar: any) => ({
       t: bar.t,
       o: bar.o,
       h: bar.h,
@@ -699,7 +1068,7 @@ function buildCompactCandidateSummary(
             : null,
       },
 
-      recentBars,
+      historicalBars,
     };
   });
 }
@@ -1539,22 +1908,14 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
       ? Math.max(buyingPower, capital)
       : capital;
 
-  const riskSettingsRows = await db
-    .select()
-    .from(riskSettingsTable)
-    .where(eq(riskSettingsTable.id, "singleton"));
-
-  const configuredMaxLeverage = Number(
-    riskSettingsRows[0]?.maxLeverageRatio,
+  // La gestión de riesgo es autónoma.
+  // Ningún parámetro estratégico se obtiene de riskSettingsTable.
+  // El agente IA determina los valores en cada ciclo usando los
+  // valores reales obtenidos directamente de IBKR.
+  const dynamicRisk = await determineDynamicRisk(
+    capital,
+    effectiveBuyingPower,
   );
-
-  const maxLeverageRatio =
-    Number.isFinite(configuredMaxLeverage) && configuredMaxLeverage >= 1
-      ? configuredMaxLeverage
-      : 1;
-  const fractionalSharesEnabled =
-    riskSettingsRows[0]?.fractionalSharesEnabled ?? true;
-  const allowShort = riskSettingsRows[0]?.allowShort ?? false;
 
   const cmerd = await determineCMerd(
     capital,
@@ -1588,14 +1949,18 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   const risk = buildDynamicRiskPlan(
     capital,
     effectiveBuyingPower,
-    maxLeverageRatio,
-    fractionalSharesEnabled,
-    allowShort,
+    dynamicRisk,
   );
+
+  latestDynamicRiskPlan = risk;
   // La gestión de riesgo pertenece únicamente a esta sesión.
   // NO se persiste en riskSettingsTable.
   
-  await Promise.all(["Inicialización IA: capital leído de IBKR", `Gestión de riesgo generada: $${risk.capitalUsd.toFixed(2)}`, "Analizando histórico de mercado real de IBKR"].map(async message => logger.info(message)));
+  await Promise.all([
+    "Inicialización IA: capital leído directamente de IBKR",
+    `Gestión de riesgo autónoma generada por IA: capital=${risk.capitalUsd.toFixed(2)} | ciclo=${risk.capitalPerCycleUsd.toFixed(2)} | maxPosition=${risk.maxPositionSizePct}% | dailyLoss=${risk.maxDailyLossPct}% | maxPositions=${risk.maxOpenPositions} | SL=${risk.stopLossPct}% | TP=${risk.takeProfitPct}% | leverage=${risk.maxLeverageRatio}x | trailing=${risk.trailingStopEnabled ? `${risk.trailingStopPct}%` : "OFF"}`,
+    "Analizando histórico de mercado real de IBKR",
+  ].map(async message => logger.info(message)));
 
   // ============================================================
   // DESCUBRIMIENTO DINÁMICO MEDIANTE IBKR MARKET SCANNER
@@ -1814,14 +2179,21 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
           const historyData = await historyResponse.json() as {
             success?: boolean;
             exists?: boolean;
-            history?: IBKRHistoricalBar[];
+            history?: {
+              symbol?: string;
+              bar?: string;
+              firstAvailableDate?: string;
+              lastUpdatedAt?: string;
+              bars?: IBKRHistoricalBar[];
+            };
             error?: string;
           };
 
           if (
             !historyData.success ||
             !historyData.exists ||
-            !Array.isArray(historyData.history)
+            !historyData.history ||
+            !Array.isArray(historyData.history.bars)
           ) {
             throw new Error(
               `No existe histórico válido para ${symbol}: ` +
@@ -1829,7 +2201,7 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
             );
           }
 
-          const bars = historyData.history;
+          const bars = historyData.history.bars;
 
           logger.info(
             {

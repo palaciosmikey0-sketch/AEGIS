@@ -1,7 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { db, agentLogsTable } from "@workspace/db";
 import { logger } from "./logger";
-import { getAIProviderAvailability } from "./ai-provider-pool";
+import { getAI2ProviderAvailability } from "./ai-provider-pool";
 
 const DEFAULT_BRIDGE_URL = "https://fraction-graduate-brewing.ngrok-free.dev";
 const SYNC_INTERVAL_MS = 5 * 60_000;
@@ -107,7 +107,7 @@ async function runMarketSyncCycle(): Promise<MarketSyncStatus> {
   syncInFlight = (async () => {
     const bridgeUrl = getBridgeUrl();
     const startedAt = new Date();
-    const availableKeys = getAIProviderAvailability();
+    const availableKeys = getAI2ProviderAvailability();
     status.state = "running";
     status.bridgeUrl = bridgeUrl;
     status.discoveredMarkets = 0;

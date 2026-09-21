@@ -792,6 +792,7 @@ export class IBKRClient {
         entryOrderType: req.orderType,
         takeProfitPrice: req.takeProfitPrice,
         stopLossPrice: req.stopLossPrice,
+        orders,
       },
       "Submitting real IBKR bracket order",
     );
@@ -860,19 +861,51 @@ export class IBKRClient {
    */
   async placeOrder(req: IBKROrderRequest): Promise<{ orderId?: number; message?: string; replyId?: string }> {
     const acct = this.accountId || (await this.getAccounts())[0];
-    const payload = {
-      orders: [{
-        conid: req.conid,
-        orderType: req.orderType,
-        side: req.side,
-        quantity: req.quantity,
-        price: req.price,
-        auxPrice: req.auxPrice,
-        tif: req.tif,
-        referrer: req.referrer ?? "AEGIS",
-        useAdaptive: false,
-      }],
+    const order: Record<string, unknown> = {
+      conid: req.conid,
+      orderType: req.orderType,
+      side: req.side,
+      quantity: req.quantity,
+      tif: req.tif,
     };
+
+    if (req.orderType === "LMT" && req.price !== undefined) {
+      order.price = req.price;
+    }
+
+    if ((req.orderType === "STP" || req.orderType === "STP LMT") && req.auxPrice !== undefined) {
+      order.auxPrice = req.auxPrice;
+    }
+
+    if (req.orderType === "STP LMT" && req.price !== undefined) {
+      order.price = req.price;
+    }
+
+    if (req.referrer) {
+      order.referrer = req.referrer;
+    }
+
+    const payload = {
+      orders: [order],
+    };
+
+    logger.info(
+      {
+        accountId: acct,
+        payload,
+        payloadTypes: {
+          conid: typeof order.conid,
+          orderType: typeof order.orderType,
+          side: typeof order.side,
+          quantity: typeof order.quantity,
+          price: typeof order.price,
+          auxPrice: typeof order.auxPrice,
+          tif: typeof order.tif,
+          referrer: typeof order.referrer,
+        },
+      },
+      "IBKR order payload before POST",
+    );
 
     const data = await this.request<Array<{ order_id?: number; id?: string; message?: string[] }>>(
       `/iserver/account/${acct}/orders`,

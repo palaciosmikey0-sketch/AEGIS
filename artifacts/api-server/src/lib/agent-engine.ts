@@ -383,7 +383,7 @@ export async function generateSignalWithAI(
 
 export async function addLog(
   level: "info" | "warning" | "error" | "trade" | "signal",
-  category: "agent" | "order" | "strategy" | "risk" | "ibkr" | "command",
+  category: "agent" | "order" | "strategy" | "risk" | "ibkr" | "command" | "signal",
   message: string,
   symbol?: string,
   details?: Record<string, unknown>
@@ -560,7 +560,7 @@ async function runAgentCycle(): Promise<void> {
 
     await addLog(
       "signal",
-      "strategy",
+      "signal",
       `Veredicto IA: ${plan.decision.decision} | posiciones seleccionadas ${positions.length}`,
       positions.length === 1 ? positions[0].symbol : undefined,
       {

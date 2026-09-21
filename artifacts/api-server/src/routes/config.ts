@@ -12,6 +12,7 @@ import {
 } from "@workspace/api-zod";
 import { addLog } from "../lib/agent-engine";
 import { IBKRClient } from "../lib/ibkr-client";
+import { getLatestDynamicRiskPlan, prepareAITradingPlan } from "../lib/ai-trading-orchestrator";
 
 const router: IRouter = Router();
 
@@ -249,21 +250,39 @@ if (config.gatewayUrl) {
   }
 });
 
-router.get("/config/risk", async (req, res): Promise<void> => {
-  const settings = await ensureRiskSettings();
-  res.json(GetRiskSettingsResponse.parse({
-    capitalAllocationUsd: settings.capitalAllocationUsd,
-    fractionalSharesEnabled: settings.fractionalSharesEnabled,
-    maxPositionSizePct: settings.maxPositionSizePct,
-    maxDailyLossPct: settings.maxDailyLossPct,
-    maxOpenPositions: settings.maxOpenPositions,
-    stopLossDefault: settings.stopLossDefault,
-    takeProfitDefault: settings.takeProfitDefault,
-    allowShort: settings.allowShort,
-    maxLeverageRatio: settings.maxLeverageRatio,
-    trailingStopEnabled: settings.trailingStopEnabled,
-    trailingStopPct: settings.trailingStopPct,
-  }));
+router.get("/config/risk", async (_req, res) => {
+  try {
+    let plan = getLatestDynamicRiskPlan();
+
+    if (!plan) {
+      const prepared = await prepareAITradingPlan();
+      plan = prepared.risk;
+    }
+
+    res.json(GetRiskSettingsResponse.parse({
+      capitalAllocationUsd: plan.capitalUsd,
+      fractionalSharesEnabled: plan.fractionalSharesEnabled,
+      maxPositionSizePct: plan.maxPositionSizePct,
+      maxDailyLossPct: plan.maxDailyLossPct,
+      maxOpenPositions: plan.maxOpenPositions,
+      stopLossDefault: plan.stopLossPct,
+      takeProfitDefault: plan.takeProfitPct,
+      allowShort: plan.allowShort,
+      maxLeverageRatio: plan.maxLeverageRatio,
+      trailingStopEnabled: plan.trailingStopEnabled,
+      trailingStopPct: plan.trailingStopPct,
+    }));
+  } catch (error) {
+    res.status(503).json({
+      success: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : String(error),
+      message:
+        "No existe un plan autónomo de riesgo disponible. No se utilizará el valor histórico de capitalAllocationUsd.",
+    });
+  }
 });
 
 router.put("/config/risk", async (req, res): Promise<void> => {

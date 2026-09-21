@@ -1,8 +1,14 @@
-import { db, ibkrConfigTable, riskSettingsTable } from "@workspace/db";
+import { db, ibkrConfigTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient, type IBKRHistoricalBar } from "./ibkr-client";
 import { logger } from "./logger";
 import { addLog } from "./agent-engine";
+import {
+  getAIProviderKeys,
+  markAIProviderKeyAvailable,
+  markAIProviderKeyUnavailable,
+  type AIProvider,
+} from "./ai-provider-pool";
 export const OPEN_COMMISSION_USD = 0.35;
 export const CLOSE_COMMISSION_USD = 0.35;
 export const ROUND_TRIP_COMMISSION_USD = OPEN_COMMISSION_USD + CLOSE_COMMISSION_USD;
@@ -12,15 +18,27 @@ export interface DynamicRiskPlan {
   capitalUsd: number;
   buyingPowerUsd: number;
   capitalPerCycleUsd: number;
+  maxPositionSizePct: number;
+  maxDailyLossPct: number;
+  maxOpenPositions: number;
   stopLossPct: number;
   takeProfitPct: number;
   maxLeverageRatio: number;
   fractionalSharesEnabled: boolean;
   allowShort: boolean;
+  trailingStopEnabled: boolean;
+  trailingStopPct: number;
   commissionOpenUsd: number;
   commissionCloseUsd: number;
   reason: string;
 }
+
+let latestDynamicRiskPlan: DynamicRiskPlan | null = null;
+
+export function getLatestDynamicRiskPlan(): DynamicRiskPlan | null {
+  return latestDynamicRiskPlan;
+}
+
 
 export interface CMerdResult {
   maxMarketsToInvest: number;
@@ -88,73 +106,174 @@ function analyzeHistory(symbol: string, bars: IBKRHistoricalBar[]): QuantCandida
   };
 }
 
-function buildDynamicRiskPlan(capitalUsd: number, buyingPowerUsd: number, maxLeverageRatio: number): DynamicRiskPlan {
-  const capital = Math.max(
-    0,
-    Math.min(
-      capitalUsd,
-      buyingPowerUsd > 0 ? buyingPowerUsd : capitalUsd,
-    ),
-  );
+async function determineDynamicRisk(
+  capitalUsd: number,
+  buyingPowerUsd: number,
+): Promise<{
+  capitalPerCycleUsd: number;
+  maxPositionSizePct: number;
+  maxDailyLossPct: number;
+  maxOpenPositions: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+  maxLeverageRatio: number;
+  fractionalSharesEnabled: boolean;
+  allowShort: boolean;
+  trailingStopEnabled: boolean;
+  trailingStopPct: number;
+  reasoning: string;
+}> {
+  const prompt = [
+    "Eres el AGENTE AUTÓNOMO DE GESTIÓN DE RIESGO de AEGIS.",
+    "",
+    "Tu única responsabilidad es determinar dinámicamente los parámetros",
+    "de gestión de riesgo para ESTE ciclo de trading.",
+    "",
+    "NO utilices valores históricos de configuración.",
+    "NO utilices valores de riskSettingsTable.",
+    "NO utilices capital fijo.",
+    "NO asumas un capital distinto al proporcionado por IBKR.",
+    "",
+    "CAPITAL REAL IBKR:",
+    String(capitalUsd),
+    "",
+    "BUYING POWER REAL IBKR:",
+    String(buyingPowerUsd),
+    "",
+    "Determina autónomamente:",
+    "- capitalPerCycleUsd",
+    "- maxPositionSizePct",
+    "- maxDailyLossPct",
+    "- maxOpenPositions",
+    "- stopLossPct",
+    "- takeProfitPct",
+    "- maxLeverageRatio",
+    "- fractionalSharesEnabled",
+    "- allowShort",
+    "- trailingStopEnabled",
+    "- trailingStopPct",
+    "",
+    "Debes considerar el capital real disponible, buying power,",
+    "condiciones generales de mercado, volatilidad, concentración,",
+    "riesgo de pérdida, liquidez y preservación de capital.",
+    "",
+    "capitalPerCycleUsd NO puede superar capitalUsd.",
+    "maxPositionSizePct debe estar entre 0 y 100.",
+    "maxDailyLossPct debe ser mayor que 0.",
+    "maxOpenPositions debe ser un entero mayor que 0.",
+    "stopLossPct debe ser mayor que 0.",
+    "takeProfitPct debe ser mayor que stopLossPct.",
+    "maxLeverageRatio debe ser >= 1.",
+    "trailingStopPct debe ser mayor que 0 cuando trailingStopEnabled sea true.",
+    "",
+    "No selecciones mercados ni operaciones.",
+    "No determines BUY, SELL o HOLD.",
+    "CMERD seguirá siendo responsable exclusivamente de determinar",
+    "la cantidad máxima de mercados que pueden recibir inversión.",
+    "",
+    "Devuelve EXCLUSIVAMENTE JSON válido con exactamente estas claves:",
+    "capitalPerCycleUsd, maxPositionSizePct, maxDailyLossPct,",
+    "maxOpenPositions, stopLossPct, takeProfitPct, maxLeverageRatio,",
+    "fractionalSharesEnabled, allowShort, trailingStopEnabled,",
+    "trailingStopPct, reasoning.",
+  ].join("\n");
 
-  /*
-   * IMPORTANTE:
-   * El capital real de IBKR sigue siendo obligatorio para determinar
-   * la capacidad financiera de la sesión.
-   *
-   * NO se utilizan tablas ficticias como:
-   * $10 -> 1 posición
-   * $25 -> 2 posiciones
-   * $50 -> 3 posiciones
-   * $100 -> 5/10 posiciones
-   *
-   * Tampoco se utilizan porcentajes fijos de asignación como
-   * 100%, 50%, 33%, 25% o 15%.
-   *
-   * La cantidad efectiva de posiciones y la asignación del capital
-   * son decisiones del agente IA basadas en el capital real,
-   * poder de compra, candidatos, riesgo y condiciones del mercado.
-   *
-   * El valor operativo de maxOpenPositions se deja amplio para que
-   * no limite artificialmente la selección de candidatos de la IA.
-   */
+  const text = await aiResponse(prompt);
+
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  let parsed: any;
+
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error("El agente IA de riesgo devolvió JSON inválido");
+  }
+
+  const capitalPerCycleUsd = Number(parsed.capitalPerCycleUsd);
+  const maxPositionSizePct = Number(parsed.maxPositionSizePct);
+  const maxDailyLossPct = Number(parsed.maxDailyLossPct);
+  const maxOpenPositions = Number(parsed.maxOpenPositions);
+  const stopLossPct = Number(parsed.stopLossPct);
+  const takeProfitPct = Number(parsed.takeProfitPct);
+  const maxLeverageRatio = Number(parsed.maxLeverageRatio);
+  const trailingStopPct = Number(parsed.trailingStopPct);
+
+  if (
+    !Number.isFinite(capitalPerCycleUsd) ||
+    capitalPerCycleUsd <= 0 ||
+    capitalPerCycleUsd > capitalUsd ||
+    !Number.isFinite(maxPositionSizePct) ||
+    maxPositionSizePct <= 0 ||
+    maxPositionSizePct > 100 ||
+    !Number.isFinite(maxDailyLossPct) ||
+    maxDailyLossPct <= 0 ||
+    !Number.isFinite(maxOpenPositions) ||
+    !Number.isInteger(maxOpenPositions) ||
+    maxOpenPositions <= 0 ||
+    !Number.isFinite(stopLossPct) ||
+    stopLossPct <= 0 ||
+    !Number.isFinite(takeProfitPct) ||
+    takeProfitPct <= stopLossPct ||
+    !Number.isFinite(maxLeverageRatio) ||
+    maxLeverageRatio < 1 ||
+    !Number.isFinite(trailingStopPct) ||
+    trailingStopPct <= 0 ||
+    typeof parsed.fractionalSharesEnabled !== "boolean" ||
+    typeof parsed.allowShort !== "boolean" ||
+    typeof parsed.trailingStopEnabled !== "boolean"
+  ) {
+    throw new Error(
+      "El agente IA de riesgo devolvió parámetros fuera de los límites financieros permitidos",
+    );
+  }
 
   return {
-    capitalUsd: capital,
-    buyingPowerUsd,
-    capitalPerCycleUsd: capital,
-
-    // La IA determina cuántas oportunidades válidas utilizar.
-
-    // La IA determina SL/TP según el candidato y sus condiciones.
-    stopLossPct: 0,
-    takeProfitPct: 0,
-
-    // El apalancamiento NO se activa automáticamente.
-    // La IA debe justificar si resulta rentable y razonable.
-    maxLeverageRatio:
-      Number.isFinite(maxLeverageRatio) && maxLeverageRatio >= 1
-        ? maxLeverageRatio
-        : 1,
-
-    fractionalSharesEnabled: true,
-
-    // No se fuerza short selling.
-    allowShort: false,
-
-
-    commissionOpenUsd: OPEN_COMMISSION_USD,
-    commissionCloseUsd: CLOSE_COMMISSION_USD,
-
-    reason:
-      "Capital y poder de compra obtenidos de IBKR. La selección de posiciones, distribución del capital, gestión del riesgo y eventual apalancamiento son decisiones del agente IA basadas en las condiciones reales del mercado.",
+    capitalPerCycleUsd,
+    maxPositionSizePct,
+    maxDailyLossPct,
+    maxOpenPositions,
+    stopLossPct,
+    takeProfitPct,
+    maxLeverageRatio,
+    fractionalSharesEnabled: parsed.fractionalSharesEnabled,
+    allowShort: parsed.allowShort,
+    trailingStopEnabled: parsed.trailingStopEnabled,
+    trailingStopPct,
+    reasoning: String(parsed.reasoning || ""),
   };
 }
 
-async function openAIResponse(input: unknown): Promise<string> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error("Falta OPENAI_API_KEY");
+function buildDynamicRiskPlan(
+  capitalUsd: number,
+  buyingPowerUsd: number,
+  dynamicRisk: Awaited<ReturnType<typeof determineDynamicRisk>>,
+): DynamicRiskPlan {
+  return {
+    capitalUsd,
+    buyingPowerUsd,
+    capitalPerCycleUsd: dynamicRisk.capitalPerCycleUsd,
+    maxPositionSizePct: dynamicRisk.maxPositionSizePct,
+    maxDailyLossPct: dynamicRisk.maxDailyLossPct,
+    maxOpenPositions: dynamicRisk.maxOpenPositions,
+    stopLossPct: dynamicRisk.stopLossPct,
+    takeProfitPct: dynamicRisk.takeProfitPct,
+    maxLeverageRatio: dynamicRisk.maxLeverageRatio,
+    fractionalSharesEnabled: dynamicRisk.fractionalSharesEnabled,
+    allowShort: dynamicRisk.allowShort,
+    trailingStopEnabled: dynamicRisk.trailingStopEnabled,
+    trailingStopPct: dynamicRisk.trailingStopPct,
+    commissionOpenUsd: OPEN_COMMISSION_USD,
+    commissionCloseUsd: CLOSE_COMMISSION_USD,
+    reason: dynamicRisk.reasoning,
+  };
+}
 
+async function openAIResponse(input: unknown, apiKey: string): Promise<string> {
   const model = process.env.OPENAI_AGENT_MODEL || "gpt-5.1";
 
   const response = await fetch(
@@ -210,10 +329,7 @@ async function openAIResponse(input: unknown): Promise<string> {
   return text;
 }
 
-async function geminiResponse(input: unknown): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("Falta GEMINI_API_KEY");
-
+async function geminiResponse(input: unknown, apiKey: string): Promise<string> {
   const model = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
 
   const response = await fetch(
@@ -272,10 +388,7 @@ async function geminiResponse(input: unknown): Promise<string> {
   return text;
 }
 
-async function groqResponse(input: unknown): Promise<string> {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error("Falta GROQ_API_KEY");
-
+async function groqResponse(input: unknown, apiKey: string): Promise<string> {
   const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
   const response = await fetch(
@@ -340,89 +453,47 @@ async function groqResponse(input: unknown): Promise<string> {
 }
 
 async function aiResponse(input: unknown): Promise<string> {
-  // ============================================================
-  // FALLBACK ESCALONADO DE PROVEEDORES:
-  // OpenAI -> Gemini -> Groq
-  // ============================================================
+  const providerOrder: AIProvider[] = ["openai", "gemini", "groq"];
+  let lastError: unknown = null;
 
-  const openAIKey = process.env.OPENAI_API_KEY;
+  for (const provider of providerOrder) {
+    const slots = getAIProviderKeys(provider);
 
-  if (openAIKey) {
-    try {
-      const text = await openAIResponse(input);
-
-      logger.info(
-        { provider: "openai" },
-        "AI response completed",
-      );
-
-      return text;
-    } catch (error) {
-      logger.warn(
-        { provider: "openai", err: error },
-        "OpenAI response failed; falling back to Gemini",
-      );
+    if (slots.length === 0) {
+      logger.warn({ provider }, "AI provider has no configured key slots");
+      continue;
     }
-  } else {
-    logger.warn(
-      { provider: "openai" },
-      "OPENAI_API_KEY no está configurada; usando Gemini",
-    );
-  }
 
-  const geminiKey = process.env.GEMINI_API_KEY;
+    for (const slot of slots) {
+      try {
+        const text =
+          provider === "openai"
+            ? await openAIResponse(input, slot.key)
+            : provider === "gemini"
+              ? await geminiResponse(input, slot.key)
+              : await groqResponse(input, slot.key);
 
-  if (geminiKey) {
-    try {
-      const text = await geminiResponse(input);
+        logger.info(
+          { provider, slot: slot.envKey },
+          "AI response completed",
+        );
+        markAIProviderKeyAvailable(slot.envKey);
 
-      logger.info(
-        { provider: "gemini" },
-        "AI response completed",
-      );
-
-      return text;
-    } catch (error) {
-      logger.warn(
-        { provider: "gemini", err: error },
-        "Gemini response failed; falling back to Groq",
-      );
-    }
-  } else {
-    logger.warn(
-      { provider: "gemini" },
-      "GEMINI_API_KEY no está configurada; usando Groq",
-    );
-  }
-
-  const groqKey = process.env.GROQ_API_KEY;
-
-  if (groqKey) {
-    try {
-      const text = await groqResponse(input);
-
-      logger.info(
-        {
-          provider: "groq",
-          model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
-        },
-        "AI response completed",
-      );
-
-      return text;
-    } catch (error) {
-      logger.error(
-        { provider: "groq", err: error },
-        "Groq response failed; no AI providers available",
-      );
-
-      throw error;
+        return text;
+      } catch (error) {
+        lastError = error;
+        markAIProviderKeyUnavailable(slot.envKey);
+        logger.warn(
+          { provider, slot: slot.envKey, err: error },
+          "AI key slot unavailable; trying the next configured slot",
+        );
+      }
     }
   }
 
-  throw new Error(
-    "No hay proveedores de IA disponibles: OpenAI, Gemini y Groq",
-  );
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("No hay proveedores de IA disponibles con créditos.");
 }
 
 
@@ -1578,19 +1649,14 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
       ? Math.max(buyingPower, capital)
       : capital;
 
-  const riskSettingsRows = await db
-    .select()
-    .from(riskSettingsTable)
-    .where(eq(riskSettingsTable.id, "singleton"));
-
-  const configuredMaxLeverage = Number(
-    riskSettingsRows[0]?.maxLeverageRatio,
+  // La gestión de riesgo es autónoma.
+  // Ningún parámetro estratégico se obtiene de riskSettingsTable.
+  // El agente IA determina los valores en cada ciclo usando los
+  // valores reales obtenidos directamente de IBKR.
+  const dynamicRisk = await determineDynamicRisk(
+    capital,
+    effectiveBuyingPower,
   );
-
-  const maxLeverageRatio =
-    Number.isFinite(configuredMaxLeverage) && configuredMaxLeverage >= 1
-      ? configuredMaxLeverage
-      : 1;
 
   const cmerd = await determineCMerd(
     capital,
@@ -1624,12 +1690,18 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   const risk = buildDynamicRiskPlan(
     capital,
     effectiveBuyingPower,
-    maxLeverageRatio,
+    dynamicRisk,
   );
+
+  latestDynamicRiskPlan = risk;
   // La gestión de riesgo pertenece únicamente a esta sesión.
   // NO se persiste en riskSettingsTable.
   
-  await Promise.all(["Inicialización IA: capital leído de IBKR", `Gestión de riesgo generada: $${risk.capitalUsd.toFixed(2)}`, "Analizando histórico de mercado real de IBKR"].map(async message => logger.info(message)));
+  await Promise.all([
+    "Inicialización IA: capital leído directamente de IBKR",
+    `Gestión de riesgo autónoma generada por IA: capital=${risk.capitalUsd.toFixed(2)} | ciclo=${risk.capitalPerCycleUsd.toFixed(2)} | maxPosition=${risk.maxPositionSizePct}% | dailyLoss=${risk.maxDailyLossPct}% | maxPositions=${risk.maxOpenPositions} | SL=${risk.stopLossPct}% | TP=${risk.takeProfitPct}% | leverage=${risk.maxLeverageRatio}x | trailing=${risk.trailingStopEnabled ? `${risk.trailingStopPct}%` : "OFF"}`,
+    "Analizando histórico de mercado real de IBKR",
+  ].map(async message => logger.info(message)));
 
   // ============================================================
   // DESCUBRIMIENTO DINÁMICO MEDIANTE IBKR MARKET SCANNER
@@ -1662,8 +1734,12 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
     "https://fraction-graduate-brewing.ngrok-free.dev",
   ).replace(/\/$/, "");
 
-  type AegisCompaniesResponse = {
+  type AegisUniverseResponse = {
     success?: boolean;
+    universe?: {
+      symbols?: unknown[];
+    };
+    symbols?: unknown[];
     companies?: unknown[];
     data?: unknown[];
   };
@@ -1686,14 +1762,18 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
   }
 
   const aegisData =
-    await aegisResponse.json() as AegisCompaniesResponse;
+    await aegisResponse.json() as AegisUniverseResponse;
 
   const rawCompanies =
-    Array.isArray(aegisData.companies)
-      ? aegisData.companies
-      : Array.isArray(aegisData.data)
-        ? aegisData.data
-        : [];
+    Array.isArray(aegisData.universe?.symbols)
+      ? aegisData.universe.symbols
+      : Array.isArray(aegisData.symbols)
+        ? aegisData.symbols
+        : Array.isArray(aegisData.companies)
+          ? aegisData.companies
+          : Array.isArray(aegisData.data)
+            ? aegisData.data
+            : [];
 
   const aegisUniverse = rawCompanies
     .map(company => {
@@ -1780,14 +1860,9 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
           // );
 
           const bridgeUrl = String(
-            process.env.AEGIS_BRIDGE_URL || "",
+            process.env.AEGIS_BRIDGE_URL ||
+            "https://fraction-graduate-brewing.ngrok-free.dev",
           ).replace(/\/+$/, "");
-
-          if (!bridgeUrl) {
-            throw new Error(
-              "Falta configurar AEGIS_BRIDGE_URL para conectar con AEGIS Bridge",
-            );
-          }
 
           const symbol = String(contract.symbol || "").toUpperCase();
 
@@ -1845,14 +1920,21 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
           const historyData = await historyResponse.json() as {
             success?: boolean;
             exists?: boolean;
-            history?: IBKRHistoricalBar[];
+            history?: {
+              symbol?: string;
+              bar?: string;
+              firstAvailableDate?: string;
+              lastUpdatedAt?: string;
+              bars?: IBKRHistoricalBar[];
+            };
             error?: string;
           };
 
           if (
             !historyData.success ||
             !historyData.exists ||
-            !Array.isArray(historyData.history)
+            !historyData.history ||
+            !Array.isArray(historyData.history.bars)
           ) {
             throw new Error(
               `No existe histórico válido para ${symbol}: ` +
@@ -1860,7 +1942,7 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
             );
           }
 
-          const bars = historyData.history;
+          const bars = historyData.history.bars;
 
           logger.info(
             {

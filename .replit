@@ -51,6 +51,7 @@ router = "path"
 
 [workflows.workflow.tasks.env]
 PORT = "8080"
+AEGIS_BRIDGE_URL = "https://fraction-graduate-brewing.ngrok-free.dev"
 
 [[workflows.workflow]]
 name = "artifacts/mockup-sandbox: Component Preview Server"
