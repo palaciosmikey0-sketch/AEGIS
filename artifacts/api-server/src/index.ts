@@ -2,6 +2,7 @@ import app from "./app";
 import { logger } from "./lib/logger";
 import { startAgentLoop, loadStrategyWeightsFromDB } from "./lib/agent-engine";
 import { startMarketSyncLoop } from "./lib/market-sync-agent";
+import { startAI2UniverseLoop } from "./lib/ai-market-analyst";
 
 const rawPort = process.env["PORT"];
 
@@ -27,6 +28,7 @@ app.listen(port, (err) => {
   // Restore AI learning from DB before starting the agent loop
   loadStrategyWeightsFromDB().then(() => {
     startMarketSyncLoop();
+    startAI2UniverseLoop();
     startAgentLoop();
   });
 });

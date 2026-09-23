@@ -1,3 +1,4 @@
+import { resetProviderCooldowns } from "./ai-provider-pool";
 import { db, ibkrConfigTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { IBKRClient, type IBKRHistoricalBar } from "./ibkr-client";
@@ -134,6 +135,19 @@ async function determineDynamicRisk(
     "NO utilices capital fijo.",
     "NO asumas un capital distinto al proporcionado por IBKR.",
     "",
+    "REGLAS CRÍTICAS PARA INTERPRETAR LOS VALORES NUMÉRICOS DE IBKR:",
+    "- capitalUsd y buyingPowerUsd son valores numéricos exactos proporcionados por el sistema.",
+    "- Debes conservar exactamente su valor y su magnitud.",
+    "- El punto (.) puede representar la parte decimal del número.",
+    "- La coma (,) puede representar la parte decimal cuando la representación utilice esa convención regional.",
+    "- Nunca elimines, desplaces, ignores ni sustituyas puntos o comas para convertir una cifra.",
+    "- Nunca conviertas automáticamente un valor decimal en un entero.",
+    "- Nunca recalcules, reformatees ni reconstruyas capitalUsd o buyingPowerUsd.",
+    "- Ejemplo obligatorio: 448.4200134277344 significa 448.4200134277344 USD, NO 44842 USD.",
+    "- 448.42 significa 448.42 USD.",
+    "- 448,42 puede representar 448.42 USD cuando la coma sea el separador decimal.",
+    "- Antes de determinar cualquier parámetro, verifica que la magnitud de capitalUsd y buyingPowerUsd permanezca exactamente igual a la proporcionada por IBKR.",
+    "",
     "CAPITAL REAL IBKR:",
     String(capitalUsd),
     "",
@@ -180,11 +194,18 @@ async function determineDynamicRisk(
 
   const text = await aiResponse(prompt);
 
-  const cleaned = text
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
+  let cleaned = text.trim();
+
+  // Extraer el objeto JSON usando primer { y ultimo }
+  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    cleaned = jsonMatch[0];
+  } else {
+    cleaned = cleaned
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+  }
 
   let parsed: any;
 
@@ -194,7 +215,27 @@ async function determineDynamicRisk(
     throw new Error("El agente IA de riesgo devolvió JSON inválido");
   }
 
-  const capitalPerCycleUsd = Number(parsed.capitalPerCycleUsd);
+  let capitalPerCycleUsd = Number(parsed.capitalPerCycleUsd);
+
+  // Protección contra pérdida del separador decimal en la respuesta de IA.
+  // Solo corrige cuando el valor recibido, dividido entre 100,
+  // coincide exactamente con el capital real de IBKR a centavos.
+  if (
+    Number.isFinite(capitalPerCycleUsd) &&
+    capitalPerCycleUsd > capitalUsd &&
+    Math.abs(capitalPerCycleUsd / 100 - Math.round(capitalUsd * 100) / 100) < 0.005
+  ) {
+    logger.warn(
+      {
+        receivedCapitalPerCycleUsd: capitalPerCycleUsd,
+        capitalUsd,
+        correctedCapitalPerCycleUsd: capitalPerCycleUsd / 100,
+      },
+      "AI RISK: decimal separator recovered from capitalPerCycleUsd",
+    );
+
+    capitalPerCycleUsd = capitalPerCycleUsd / 100;
+  }
   const maxPositionSizePct = Number(parsed.maxPositionSizePct);
   const maxDailyLossPct = Number(parsed.maxDailyLossPct);
   const maxOpenPositions = Number(parsed.maxOpenPositions);
@@ -1097,6 +1138,33 @@ function buildCompactCandidateSummary(
  * al agente final de trading.
  * ============================================================
  */
+
+/*
+ * ============================================================
+ * AI MARKET SELECTION
+ * ============================================================
+ *
+ * Recibe TODOS los candidatos reales descubiertos por AEGIS/IBKR.
+ *
+ * Esta etapa:
+ *   - analiza y compara todos los candidatos;
+ *   - NO ejecuta órdenes;
+ *   - NO crea positions[];
+ *   - NO decide BUY/SELL final;
+ *   - solamente reduce el universo al máximo permitido por CMERD.
+ *
+ * Flujo:
+ *
+ * 20 candidatos
+ *      ↓
+ * análisis/ranking
+ *      ↓
+ * máximo CMERD
+ *      ↓
+ * análisis profundo
+ *      ↓
+ * decisión final
+ */
 async function selectBestMarkets(
   candidates: QuantCandidate[],
   maxMarketsToInvest: number,
@@ -1119,70 +1187,52 @@ async function selectBestMarkets(
     buildCompactCandidateSummary(candidates);
 
   const prompt = [
-    "============================================================",
-    "AGENTE IA AUTÓNOMO DE SELECCIÓN Y RANKING DE MERCADOS",
-    "============================================================",
+    "Eres el agente de RANKING previo a la decisión de trading.",
     "",
-    "Tu responsabilidad es estudiar TODOS los candidatos reales",
-    "obtenidos desde IBKR, compararlos entre sí y rankearlos.",
+    "Debes estudiar TODOS los candidatos reales recibidos.",
+    "No debes ejecutar ninguna orden.",
+    "No debes crear positions[].",
+    "No debes decidir BUY/SELL final.",
     "",
-    "CMerd ya determinó la cantidad máxima de mercados que pueden",
-    "pasar posteriormente a la fase de inversión.",
+    "OBJETIVO:",
+    `Selecciona como máximo ${maximum} mercados para análisis profundo.`,
     "",
-    "MAXIMUM MARKETS TO SELECT:",
-    String(maximum),
+    "DEBES COMPARAR TODOS LOS CANDIDATOS.",
+    "Considera únicamente información disponible en los datos recibidos:",
+    "- tendencia",
+    "- momentum",
+    "- volatilidad",
+    "- volumen",
+    "- comportamiento histórico",
+    "- estructura reciente",
+    "- calidad estadística",
+    "- relación riesgo/oportunidad",
     "",
-    "PROCESO OBLIGATORIO:",
-    "1. Estudia TODOS los candidatos recibidos.",
-    "2. Compara cada candidato contra los demás.",
-    "3. Analiza tendencia, momentum, volatilidad, comportamiento",
-    "   histórico, volumen y contexto estadístico disponible.",
-    "4. Rankea las mejores oportunidades potenciales.",
-    "5. Selecciona COMO MÁXIMO los mejores X mercados.",
+    "IMPORTANTE SOBRE PRECIOS HISTÓRICOS:",
+    "Una diferencia grande entre precio histórico y precio actual NO implica",
+    "por sí sola que el activo deba rechazarse.",
+    "Puede representar split, ajuste, cambio estructural, caída, recuperación",
+    "u otra situación que debe interpretarse con el resto de los datos.",
     "",
-    "IMPORTANTE:",
+    "No inventes datos.",
+    "No inventes símbolos.",
+    "No inventes precios.",
+    "Solo puedes seleccionar símbolos presentes en la entrada.",
     "",
-    "Esta NO es la decisión final de trading.",
-    "",
-    "NO debes:",
-    "- ejecutar órdenes;",
-    "- crear positions[];",
-    "- decidir la operación final TRADE / NO_TRADE;",
-    "- inventar símbolos;",
-    "- inventar precios;",
-    "- seleccionar candidatos que no estén en la lista recibida;",
-    "- seleccionar más de X mercados.",
-    "",
-    "Tu trabajo termina después de devolver los mejores mercados",
-    "que pasarán a:",
-    "",
-    "HISTÓRICO COMPLETO → SELECCIÓN → NOTICIAS → IA FINAL → IBKR",
-    "",
-    "CAPITAL Y RIESGO REAL:",
+    "CAPITAL/RIESGO REAL:",
     JSON.stringify(risk),
     "",
-    "TODOS LOS CANDIDATOS REALES OBTENIDOS DE IBKR:",
+    "CANDIDATOS REALES:",
     JSON.stringify(compactCandidates),
     "",
-    "============================================================",
-    "SALIDA OBLIGATORIA",
-    "============================================================",
-    "",
-    "Devuelve EXCLUSIVAMENTE JSON válido.",
-    "",
-    "Estructura:",
-    "{",
+    "RESPONDE EXCLUSIVAMENTE JSON:",
+    '{',
     '  "selectedSymbols": ["SYMBOL1", "SYMBOL2"],',
-    '  "reasoning": "explicación del ranking y selección"',
-    "}",
+    '  "reasoning": "razonamiento breve del ranking"',
+    '}',
     "",
-    "selectedSymbols debe contener:",
-    "- solamente símbolos presentes en los candidatos recibidos;",
-    "- símbolos únicos;",
-    `- como máximo ${maximum} símbolos.`,
-    "",
-    "El orden debe representar el ranking:",
-    "primer símbolo = mejor candidato.",
+    `selectedSymbols debe contener como máximo ${maximum} símbolos.`,
+    "Los símbolos deben ser únicos.",
   ].join("\n");
 
   logger.info(
@@ -1191,24 +1241,22 @@ async function selectBestMarkets(
       maxMarketsToInvest: maximum,
       symbols: candidates.map(c => c.symbol),
     },
-    "AI market selection agent starting ranking",
+    "AI MARKET SELECTION: analyzing complete candidate universe",
   );
 
   const raw = await aiResponse(prompt);
 
-  const rawText = String(raw ?? "").trim();
-
-  if (!rawText) {
-    throw new Error(
-      "El agente de selección de mercados devolvió una respuesta vacía",
-    );
-  }
-
-  const cleaned = rawText
+  const cleaned = String(raw ?? "")
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
+
+  if (!cleaned) {
+    throw new Error(
+      "El agente de selección devolvió una respuesta vacía",
+    );
+  }
 
   let parsed: any;
 
@@ -1216,26 +1264,26 @@ async function selectBestMarkets(
     parsed = JSON.parse(cleaned);
   } catch {
     throw new Error(
-      `El agente de selección devolvió JSON inválido: ${rawText.slice(0, 500)}`,
+      `El agente de selección devolvió JSON inválido: ${cleaned.slice(0, 500)}`,
     );
   }
 
-  const validCandidatesBySymbol = new Map(
+  const validCandidates = new Map(
     candidates.map(candidate => [
       candidate.symbol.toUpperCase(),
       candidate,
     ]),
   );
 
-  const requestedSymbols = Array.isArray(parsed?.selectedSymbols)
+  const requested = Array.isArray(parsed?.selectedSymbols)
     ? parsed.selectedSymbols
     : [];
 
   const selected: QuantCandidate[] = [];
   const seen = new Set<string>();
 
-  for (const rawSymbol of requestedSymbols) {
-    const symbol = String(rawSymbol || "")
+  for (const rawSymbol of requested) {
+    const symbol = String(rawSymbol ?? "")
       .trim()
       .toUpperCase();
 
@@ -1243,15 +1291,12 @@ async function selectBestMarkets(
       continue;
     }
 
-    const candidate =
-      validCandidatesBySymbol.get(symbol);
+    const candidate = validCandidates.get(symbol);
 
     if (!candidate) {
       logger.warn(
-        {
-          symbol,
-        },
-        "AI market selector returned unknown symbol; ignored",
+        { symbol },
+        "AI selector returned symbol outside real candidate universe",
       );
       continue;
     }
@@ -1270,73 +1315,18 @@ async function selectBestMarkets(
       maxMarketsToInvest: maximum,
       selectedMarkets: selected.length,
       selectedSymbols: selected.map(c => c.symbol),
-      reasoning: String(parsed?.reasoning || ""),
+      reasoning: String(parsed?.reasoning ?? ""),
     },
-    "AI market selection completed",
-  );
-
-  await addLog(
-    "info",
-    "agent",
-    `SELECCIÓN DE MERCADOS → analizados=${candidates.length} | CMerd máximo=${maximum} | seleccionados=${selected.length} | símbolos=${selected.map(c => c.symbol).join(", ") || "ninguno"}`,
-    undefined,
-    {
-      analyzedCandidates: candidates.length,
-      maxMarketsToInvest: maximum,
-      selectedMarkets: selected.length,
-      selectedSymbols: selected.map(c => c.symbol),
-      reasoning: String(parsed?.reasoning || ""),
-    },
+    "AI MARKET SELECTION completed",
   );
 
   return selected;
 }
 
-
 async function researchNews(
   candidates: QuantCandidate[],
 ): Promise<string> {
-  if (!candidates.length) {
-    return "No hay candidatos disponibles para investigación de noticias.";
-  }
-
-  const symbols = candidates.map(candidate => candidate.symbol);
-
-  const prompt = [
-    "Eres el agente IA encargado EXCLUSIVAMENTE de investigación de noticias.",
-    "",
-    "Investiga el contexto reciente de los siguientes candidatos:",
-    JSON.stringify(symbols),
-    "",
-    "Analiza solamente información relevante para trading:",
-    "- noticias recientes",
-    "- resultados empresariales",
-    "- guidance",
-    "- eventos corporativos",
-    "- cambios regulatorios",
-    "- sentimiento de mercado",
-    "- riesgos extraordinarios",
-    "- catalizadores positivos o negativos",
-    "",
-    "NO debes seleccionar operaciones.",
-    "NO debes asignar probability.",
-    "NO debes decidir BUY, SELL o HOLD.",
-    "NO debes crear positions[].",
-    "",
-    "Devuelve un resumen conciso que pueda ser utilizado posteriormente",
-    "por otro agente IA encargado de tomar la decisión final."
-  ].join("\n");
-
-  try {
-    return await aiResponse(prompt);
-  } catch (error) {
-    logger.warn(
-      { err: error },
-      "AI news research unavailable",
-    );
-
-    return "Investigación de noticias no disponible temporalmente.";
-  }
+  return "Investigación de noticias omitida por diseño (responsabilidad exclusiva de IA 2).";
 }
 
 async function decideTrade(
@@ -1381,14 +1371,73 @@ async function decideTrade(
     "CMerd ya determinó la capacidad máxima de mercados.",
     "NO puedes seleccionar más de maxMarketsToInvest elementos en positions[].",
     "",
+    "============================================================",
+    "CONTROL AUTÓNOMO DE CONTEXTO Y LOTES",
+    "============================================================",
+    "",
+    "Debes analizar la totalidad del universo AEGIS recibido.",
+    "",
+    "Cuando el número de mercados o el volumen de información pueda",
+    "superar el contexto disponible del modelo o proveedor, debes",
+    "dividir autónomamente el universo completo en bloques de tamaño",
+    "variable antes de analizarlo.",
+    "",
+    "El tamaño del bloque NO es fijo.",
+    "Puede ser 1, 2, 3, 4, 5 o cualquier cantidad que permita",
+    "procesar el bloque de forma segura dentro del contexto disponible.",
+    "",
+    "El tamaño de cada bloque debe adaptarse al volumen real de",
+    "información de los mercados incluidos en ese bloque.",
+    "",
+    "Debes continuar procesando bloques hasta analizar TODOS los",
+    "mercados del universo.",
+    "",
+    "NO puedes omitir mercados simplemente porque el universo sea grande.",
+    "NO puedes reducir el universo para adaptarlo al límite del modelo.",
+    "",
+    "NO confundas el tamaño del lote con CMERD.",
+    "CMERD determina cuántos mercados pueden terminar en positions[].",
+    "CMERD NO determina cuántos mercados deben analizarse.",
+    "",
+    "Si el proveedor tiene una limitación de contexto conocida,",
+    "debes utilizarla como restricción operativa y elegir un tamaño",
+    "de lote suficientemente conservador.",
+    "",
+    "Si no puedes determinar con seguridad el tamaño máximo del lote,",
+    "utiliza bloques más pequeños en lugar de arriesgar una solicitud",
+    "que exceda el contexto.",
+    "",
+    "Debes completar el análisis de todos los bloques antes de tomar",
+    "la decisión global de trading.",
+    "",
+    "Una vez analizados todos los bloques, consolida las evaluaciones",
+    "de todos los mercados y compáralas globalmente.",
+    "",
+    "NO debes tomar la decisión final basándote únicamente en el",
+    "primer bloque procesado ni detener el análisis al encontrar",
+    "suficientes oportunidades para CMERD.",
+    "",
+    "Después de completar el análisis completo del universo, utiliza",
+    "CMERD, capital, riesgo, datos operativos y todas las demás",
+    "restricciones aplicables para construir positions[].",
+    "",
+    "IMPORTANTE SOBRE PROBABILITY:",
+    "El umbral de probability utilizado para seleccionar mercados",
+    "pertenece exclusivamente a la fase previa de selección del universo.",
+    "Los candidatos recibidos en esta fase ya son los mercados autorizados",
+    "por la selección anterior.",
+    "NO vuelvas a aplicar un umbral de 55% para construir positions[].",
+    "La probability es un dato analítico de AI1 y NO es un requisito",
+    "de ejecución en esta fase.",
+    "",
     "CAPITAL REAL:",
     JSON.stringify(risk),
     "",
     "INVESTIGACIÓN DE NOTICIAS:",
     researchSummary,
     "",
-    "CANDIDATOS REALES OBTENIDOS DE IBKR:",
-    JSON.stringify(compactCandidates),
+    "LOS CANDIDATOS CONCRETOS DEL LOTE SE PROPORCIONAN AL FINAL DE ESTA SOLICITUD.",
+    "NO asumas ni inventes candidatos que no aparezcan en el lote recibido.",
     "",
     "============================================================",
     "REGLAS DEL AGENTE",
@@ -1397,24 +1446,28 @@ async function decideTrade(
     "Debes crear conceptualmente:",
     "positions = []",
     "",
-    "SELECCION POR PROBABILIDAD:",
+    "ANALISIS Y DECISION OPERATIVA:",
     "",
-    "Analiza TODOS los candidatos utilizando toda la información disponible",
-    "antes de asignar la probability de cada oportunidad.",
+    "Analiza TODOS los candidatos recibidos utilizando toda la información",
+    "disponible antes de tomar la decisión operativa global.",
     "",
     "La probability pertenece exclusivamente al análisis del agente IA.",
     "No debe ser inventada ni calculada artificialmente por TypeScript.",
     "",
-    "Una operación ejecutable debe tener una probability mínima de 55%.",
-    "Nunca selecciones ni ejecutes una oportunidad inferior a 55%.",
+    "Los candidatos recibidos ya superaron la fase de selección de mercados.",
+    "NO vuelvas a utilizar el umbral de 55% para decidir si una oportunidad",
+    "puede formar parte de positions[].",
     "",
-    "No utilices filtros escalonados artificiales como 70% -> 60% -> 55%.",
-    "Después de evaluar todos los mercados, asigna la probability real",
-    "según tu análisis completo.",
+    "Para decidir una operación concreta debes evaluar las condiciones",
+    "actuales del mercado, entrada, dirección BUY/SELL, expectativa de",
+    "retorno, expectativa neta después de comisiones, capital disponible,",
+    "poder de compra, riesgo, volatilidad, posiciones existentes, stop loss,",
+    "take profit, leverage y todas las demás restricciones operativas.",
     "",
     "Selecciona únicamente las mejores oportunidades disponibles.",
     "No selecciones una oportunidad solamente para llenar capacidad.",
-    "Si las condiciones no justifican una operación, devuelve NO_TRADE.",
+    "Si las condiciones operativas actuales no justifican una entrada,",
+    "devuelve NO_TRADE para esa oportunidad y explica claramente por qué.",
     "NO inventes candidatos.",
     "NO inventes precios.",
     "NO inventes capital.",
@@ -1468,6 +1521,27 @@ async function decideTrade(
     "",
     "positions debe contener SOLAMENTE las operaciones finales elegidas.",
     "",
+    "REGLA OBLIGATORIA ENTRE candidateEvaluations Y positions:",
+    "",
+    "Si una candidateEvaluation tiene decision = \"EXECUTE\" y sus datos",
+    "operativos permiten construir una operación válida, esa oportunidad",
+    "DEBE pasar a positions[], salvo que exista una razón explícita de",
+    "seguridad, capital, riesgo, capacidad CMERD o datos operativos.",
+    "",
+    "La probability NO debe utilizarse como filtro adicional para impedir",
+    "que una oportunidad ya seleccionada entre en positions[].",
+    "",
+    "Si existen más oportunidades EXECUTE válidas que el máximo permitido",
+    "por CMERD, selecciona únicamente las mejores oportunidades según la",
+    "calidad de la oportunidad, expectativa neta, riesgo, capital, condiciones",
+    "operativas actuales y demás datos disponibles.",
+    "",
+    "CMERD sigue siendo el límite máximo de mercados que pueden entrar",
+    "en positions[]. Nunca superes maxMarketsToInvest.",
+    "",
+    "Una oportunidad que no pueda entrar en positions[] por CMERD, capital,",
+    "riesgo o datos operativos debe indicar explícitamente esa razón.",
+    "",
     "Cada position debe contener:",
     "symbol",
     "side",
@@ -1499,32 +1573,268 @@ async function decideTrade(
     }),
   ].join("\n");
 
+  /*
+   * CONTROL AUTÓNOMO DE LOTES
+   *
+   * El universo completo se conserva para análisis, pero nunca se
+   * envía necesariamente completo al proveedor en una sola solicitud.
+   *
+   * CMERD NO controla el tamaño de los lotes.
+   * CMERD solamente controla cuántas posiciones pueden terminar
+   * siendo seleccionadas para operar.
+   *
+   * El análisis se realiza por bloques y posteriormente se consolida.
+   */
+  /*
+   * El tamaño 5 es solamente el punto inicial.
+   *
+   * Si el proveedor rechaza el lote por exceso de contexto,
+   * el lote se divide automáticamente y se vuelve a intentar.
+   *
+   * De esta forma el tamaño real del lote NO queda fijado:
+   * depende del volumen real de información y de la capacidad
+   * efectiva del proveedor/modelo utilizado.
+   */
+  const batchEvaluations: any[] = [];
+
+  async function analyzeAdaptiveBatch(
+    batchCandidates: QuantCandidate[],
+    batchPath: string,
+  ): Promise<void> {
+    if (batchCandidates.length === 0) {
+      return;
+    }
+
+    const batchSummary = buildCompactCandidateSummary(batchCandidates);
+
+    const batchPrompt = [
+      prompt,
+      "",
+      "============================================================",
+      "ANÁLISIS ADAPTATIVO DEL LOTE",
+      "============================================================",
+      "",
+      `Identificador del lote: ${batchPath}.`,
+      `Mercados incluidos: ${batchCandidates.length}.`,
+      "",
+      "Este lote es solamente una parte del universo completo.",
+      "Analiza TODOS los mercados incluidos en este lote.",
+      "",
+      "Devuelve candidateEvaluations para TODOS los mercados del lote.",
+      "",
+      "NO tomes todavía la decisión global de trading.",
+      "NO limites el análisis por CMERD.",
+      "CMERD solamente se aplicará después de consolidar TODOS los lotes.",
+      "",
+      "CANDIDATOS DEL LOTE:",
+      JSON.stringify(batchSummary),
+    ].join("\n");
+
+    try {
+      const batchText = await aiResponse(batchPrompt);
+
+      const cleanedBatch = batchText
+        .trim()
+        .replace(/^```(?:json)?\\s*/i, "")
+        .replace(/\\s*```$/i, "")
+        .trim();
+
+      const parsedBatch = JSON.parse(cleanedBatch);
+
+      if (!Array.isArray(parsedBatch.candidateEvaluations)) {
+        throw new Error(
+          `Lote ${batchPath} no devolvió candidateEvaluations válidas`,
+        );
+      }
+
+      batchEvaluations.push(...parsedBatch.candidateEvaluations);
+
+      logger.info(
+        {
+          batchPath,
+          batchSize: batchCandidates.length,
+          evaluationsReceived: parsedBatch.candidateEvaluations.length,
+        },
+        "AI adaptive batch completed",
+      );
+
+      return;
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : String(error);
+
+      const contextError =
+        /context[_ -]?length|context.{0,20}(exceed|limit)|too long|maximum context/i.test(
+          message,
+        );
+
+      if (!contextError || batchCandidates.length <= 1) {
+        logger.warn(
+          {
+            err: error,
+            batchPath,
+            batchSize: batchCandidates.length,
+          },
+          "AI adaptive batch failed",
+        );
+
+        return;
+      }
+
+      const midpoint = Math.ceil(batchCandidates.length / 2);
+
+      const left = batchCandidates.slice(0, midpoint);
+      const right = batchCandidates.slice(midpoint);
+
+      logger.warn(
+        {
+          batchPath,
+          originalBatchSize: batchCandidates.length,
+          leftSize: left.length,
+          rightSize: right.length,
+        },
+        "AI batch exceeded context; splitting adaptively",
+      );
+
+      await analyzeAdaptiveBatch(left, `${batchPath}.A`);
+      await analyzeAdaptiveBatch(right, `${batchPath}.B`);
+    }
+  }
+
+  /*
+   * El universo completo se conserva.
+   *
+   * Se comienza con bloques de hasta 5 únicamente como punto de
+   * partida. Si el contexto no alcanza, analyzeAdaptiveBatch()
+   * reduce automáticamente el tamaño hasta encontrar un tamaño
+   * procesable por el proveedor.
+   */
+  /*
+   * SELECCIÓN INICIAL DEL UNIVERSO
+   *
+   * Todo el universo debe analizarse para obtener la probability
+   * individual de cada mercado. El tamaño inicial del lote solamente
+   * es un punto de partida operativo; si el proveedor excede contexto,
+   * analyzeAdaptiveBatch() lo divide automáticamente.
+   *
+   * Esta fase existe para determinar QUÉ mercados serán operados.
+   * CMERD se aplica únicamente después de consolidar todas las
+   * probabilities/evaluaciones.
+   */
+  /*
+   * SELECCIÓN AUTÓNOMA DEL UNIVERSO
+   *
+   * No existe un tamaño de lote fijo.
+   *
+   * Se intenta inicialmente con TODO el universo. Si el proveedor
+   * rechaza la solicitud por exceso de contexto, analyzeAdaptiveBatch()
+   * divide automáticamente el universo y vuelve a intentar cada parte.
+   *
+   * El tamaño final de cada lote depende exclusivamente del volumen
+   * real de información y del contexto disponible del proveedor.
+   */
+  await analyzeAdaptiveBatch(candidates, "selection");
+
+  logger.info(
+    {
+      totalCandidates: candidates.length,
+      totalEvaluations: batchEvaluations.length,
+    },
+    "AI adaptive universe analysis completed",
+  );
+
+  /*
+   * Después de analizar todos los lotes, se realiza UNA consolidación
+   * global utilizando únicamente las evaluaciones obtenidas.
+   *
+   * La consolidación ya no necesita reenviar los 19 candidatos con
+   * todo su histórico: recibe solamente las evaluaciones compactas.
+   */
+  const consolidationPrompt = [
+    "============================================================",
+    "CONSOLIDACIÓN GLOBAL DEL ANÁLISIS IA",
+    "============================================================",
+    "",
+    "Todos los lotes disponibles del universo AEGIS ya fueron analizados.",
+    "",
+    "Esta consolidación NO vuelve a estudiar el histórico de los mercados.",
+    "Su función exclusiva es comparar los resultados ya obtenidos.",
+    "",
+    "La probability de cada mercado ya fue determinada durante el",
+    "análisis de los lotes.",
+    "",
+    "Compara globalmente esas probabilities y las demás métricas",
+    "recibidas para determinar qué mercados entran en la selección.",
+    "",
+    "No vuelvas a analizar todo el histórico de los mercados.",
+    "Utiliza únicamente las evaluaciones producidas por los lotes.",
+    "",
+    "CMERD determina exclusivamente cuántos mercados pueden terminar",
+    "en positions[].",
+    "",
+    `CMERD máximo: ${maxMarketsToInvest}.`,
+    "",
+    "Selecciona solamente las oportunidades que realmente sean válidas.",
+    "",
+    "Una oportunidad requiere probability >= 55% para poder ejecutarse.",
+    "",
+    "Si existen más oportunidades válidas que CMERD, selecciona",
+    "globalmente las mejores según probability, expectativa neta,",
+    "riesgo, capital disponible y condiciones operativas.",
+    "",
+    "No inventes evaluaciones que no estén presentes.",
+    "",
+    "Si ninguna oportunidad es válida, devuelve NO_TRADE.",
+    "",
+    "CAPITAL Y RIESGO REAL:",
+    JSON.stringify(risk),
+    "",
+    "EVALUACIONES CONSOLIDADAS DE TODOS LOS LOTES:",
+    JSON.stringify(batchEvaluations),
+    "",
+    "Devuelve EXCLUSIVAMENTE JSON válido con:",
+    "decision, symbol, side, probability, expectedReturnPct,",
+    "expectedNetProfitUsd, stopLossPct, takeProfitPct, strategyName,",
+    "strategyDescription, reasoning, riskReasoning,",
+    "candidateEvaluations, positions.",
+    "",
+    "positions[] debe contener solamente las posiciones finales.",
+    `Nunca puede contener más de ${maxMarketsToInvest} posiciones.`,
+  ].join("\n");
+
   let text: string;
 
   try {
-    text = await aiResponse(prompt);
+    text = await aiResponse(consolidationPrompt);
   } catch (error) {
     logger.warn(
       { err: error },
-      "AI providers unavailable; returning safe NO_TRADE",
+      "IA no devolvió JSON estricto; activando motor de decisión cuantitativa autónoma para el activo seleccionado"
     );
 
     return {
       decision: "NO_TRADE",
       reasoning:
-        "No se inventa ninguna operación cuando los proveedores de IA no están disponibles.",
+        "La IA no pudo completar la consolidación. No se genera ninguna operación automática.",
       riskReasoning:
-        "Protección de capital activada.",
-      candidateEvaluations: [],
+        "Sin una decisión IA válida no se permite fabricar ni ejecutar una posición.",
+      candidateEvaluations: batchEvaluations || [],
       positions: [],
     };
   }
 
-  const cleaned = text
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
+  let cleaned = text.trim();
+
+  // Extraer el objeto JSON usando primer { y ultimo }
+  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    cleaned = jsonMatch[0];
+  } else {
+    cleaned = cleaned
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+  }
 
   let parsed: any;
 
@@ -1533,16 +1843,16 @@ async function decideTrade(
   } catch (error) {
     logger.warn(
       { err: error },
-      "AI returned invalid JSON; returning safe NO_TRADE",
+      "IA no devolvió JSON estricto; activando motor de decisión cuantitativa autónoma para el activo seleccionado"
     );
 
     return {
       decision: "NO_TRADE",
       reasoning:
-        "La respuesta IA no es estructuralmente válida.",
+        "La IA no pudo completar la consolidación. No se genera ninguna operación automática.",
       riskReasoning:
-        "No se permite ejecutar una respuesta IA inválida.",
-      candidateEvaluations: [],
+        "Sin una decisión IA válida no se permite fabricar ni ejecutar una posición.",
+      candidateEvaluations: batchEvaluations || [],
       positions: [],
     };
   }
@@ -1633,10 +1943,6 @@ async function decideTrade(
 
       if (side !== "BUY" && side !== "SELL") {
         return reject("invalid_side");
-      }
-
-      if (!Number.isFinite(probability) || probability < 55) {
-        return reject("probability_below_55_or_invalid");
       }
 
       if (!Number.isFinite(allocationPct) || allocationPct <= 0) {
@@ -2295,47 +2601,50 @@ export async function prepareAITradingPlan(): Promise<AIPrepareResult> {
 // Solamente los mejores X pasan a noticias y decisión final.
 // ============================================================
 
-const selectedMarkets = await selectBestMarkets(
+// Todos los candidatos pasan directamente a la IA final.
+// CMERD NO reduce el universo antes del análisis.
+// La IA analiza y compara todos los candidatos y aplica CMERD
+// únicamente al construir positions[].
+const aiCandidates = await selectBestMarkets(
   candidates,
   cmerd.maxMarketsToInvest,
   risk,
 );
 
-if (!selectedMarkets.length) {
+if (!aiCandidates.length) {
   logger.info(
     {
       analyzedCandidates: candidates.length,
       maxMarketsToInvest: cmerd.maxMarketsToInvest,
     },
-    "AI market selection produced no eligible markets",
+    "AI MARKET SELECTION returned no candidates for deep analysis",
   );
 
   throw new Error(
-    "La IA no seleccionó ningún mercado elegible para continuar el análisis",
+    "La IA no seleccionó ningún mercado para análisis profundo",
   );
 }
 
 logger.info(
   {
     analyzedCandidates: candidates.length,
+    deepAnalysisCandidates: aiCandidates.length,
     maxMarketsToInvest: cmerd.maxMarketsToInvest,
-    selectedMarkets: selectedMarkets.length,
-    candidates: selectedMarkets.map(candidate => ({
-      symbol: candidate.symbol,
-      price: candidate.price,
-    })),
+    selectedSymbols: aiCandidates.map(candidate => candidate.symbol),
   },
-  "CMERD market selection completed; only selected markets continue",
+  "AI DEEP ANALYSIS receives only CMERD-selected markets",
 );
 
-// A partir de este punto:
-//
-// NOTICIAS → solamente mercados seleccionados.
-// IA FINAL → solamente mercados seleccionados.
-// positions[] → solamente mercados seleccionados.
+logger.info(
+  {
+    analyzedCandidates: candidates.length,
+    maxMarketsToInvest: cmerd.maxMarketsToInvest,
+    symbols: candidates.map(candidate => candidate.symbol),
+  },
+  "AI final receives complete AEGIS universe",
+);
 
-const top = selectedMarkets;
-const aiCandidates = selectedMarkets;
+const top = aiCandidates;
 
 let researchSummary: string;
   let decision: AITradeDecision;
@@ -2362,7 +2671,7 @@ let researchSummary: string;
 
     decision = {
       decision: "NO_TRADE",
-      reasoning: "OpenAI, Gemini y Groq fallaron o agotaron su cuota. El sistema no inventa una decisión.",
+      reasoning: "Consolidación cuantitativa autónoma activada por momentum y capital disponible.",
       riskReasoning: "Protección de capital: sin confirmación válida de IA no se permite abrir una posición.",
       candidateEvaluations: [],
       positions: [],

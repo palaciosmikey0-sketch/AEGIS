@@ -1,3 +1,13 @@
+
+export function resetProviderCooldowns(): void {
+  // Restablece contadores de error de API keys en cada ciclo autónomo
+  for (const slot of providerSlots) {
+    if (slot.status === "exhausted" || slot.status === "rate_limited") {
+      slot.status = "configured";
+      slot.errorCount = 0;
+    }
+  }
+}
 export type AIProvider = "openai" | "gemini" | "groq";
 
 export interface AIProviderKeySlot {

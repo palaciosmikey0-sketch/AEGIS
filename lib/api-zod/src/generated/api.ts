@@ -120,7 +120,7 @@ export const SendCommandResponse = zod.object({
  */
 export const GetAgentSignalsResponseItem = zod.object({
   "id": zod.string(),
-  "symbol": zod.string(),
+  "symbol": zod.string().nullish(),
   "type": zod.enum(['buy', 'sell', 'hold']),
   "strength": zod.number(),
   "confidence": zod.number().optional(),
@@ -169,7 +169,7 @@ export const GetAccountSummaryResponse = zod.object({
  */
 export const GetPositionsResponseItem = zod.object({
   "id": zod.string(),
-  "symbol": zod.string(),
+  "symbol": zod.string().nullish(),
   "quantity": zod.number(),
   "avgCost": zod.number(),
   "currentPrice": zod.number(),

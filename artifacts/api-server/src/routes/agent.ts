@@ -157,7 +157,7 @@ router.get("/agent/signals", async (_req, res): Promise<void> => {
   const logs = await db
     .select()
     .from(agentLogsTable)
-    .where(eq(agentLogsTable.category, "signal"))
+    .where(eq(agentLogsTable.level, "signal"))
     .orderBy(desc(agentLogsTable.timestamp))
     .limit(50);
 
@@ -175,8 +175,6 @@ router.get("/agent/signals", async (_req, res): Promise<void> => {
         : {};
     const symbol = String(log.symbol || position.symbol || "").toUpperCase();
 
-    if (!symbol) return [];
-
     const decision = String(position.side || details.decision || "").toLowerCase();
     const type =
       decision === "sell" || decision === "short"
@@ -187,7 +185,7 @@ router.get("/agent/signals", async (_req, res): Promise<void> => {
 
     return [{
       id: log.id,
-      symbol,
+      symbol: symbol || null,
       type,
       strength: Number(position.strength || 0),
       confidence: Number(position.confidence || 0),
