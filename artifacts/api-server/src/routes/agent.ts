@@ -166,9 +166,19 @@ router.get("/agent/signals", async (_req, res): Promise<void> => {
       log.details && typeof log.details === "object"
         ? log.details as Record<string, unknown>
         : {};
+    const planDetails =
+      details.plan && typeof details.plan === "object"
+        ? details.plan as Record<string, unknown>
+        : {};
+    const planDecision =
+      planDetails.decision && typeof planDetails.decision === "object"
+        ? planDetails.decision as Record<string, unknown>
+        : {};
     const positions = Array.isArray(details.positions)
       ? details.positions
-      : [];
+      : Array.isArray(planDecision.positions)
+        ? planDecision.positions
+        : [];
     const position =
       positions[0] && typeof positions[0] === "object"
         ? positions[0] as Record<string, unknown>
@@ -183,33 +193,65 @@ router.get("/agent/signals", async (_req, res): Promise<void> => {
           ? "buy"
           : "hold";
 
-    return [{
-      id: log.id,
-      symbol: symbol || null,
-      type,
-      strength: Number(position.strength || 0),
-      confidence: Number(position.confidence || 0),
-      timestamp: log.timestamp.toISOString(),
-      price: Number(position.entryPrice || position.price || 0),
-      indicators: {
-        rsi: null,
-        macd: null,
-        macdSignal: null,
-        macdHistogram: null,
-        ema20: null,
-        ema50: null,
-        sma200: null,
-        bollingerUpper: null,
-        bollingerMiddle: null,
-        bollingerLower: null,
-        atr: null,
-        volume: null,
-      },
-      reason: log.message,
-      strategyId: typeof position.strategyId === "string"
-        ? position.strategyId
-        : null,
-    }];
+    if (positions.length === 0) {
+      return [];
+    }
+
+    return positions
+      .filter((item): item is Record<string, unknown> =>
+        !!item && typeof item === "object"
+      )
+      .map((position) => {
+        const positionSymbol = String(
+          position.symbol || log.symbol || ""
+        ).toUpperCase();
+
+        const positionDecision = String(
+          position.side || details.decision || ""
+        ).toLowerCase();
+
+        const positionType =
+          positionDecision === "sell" || positionDecision === "short"
+            ? "sell"
+            : positionDecision === "buy" || positionDecision === "long"
+              ? "buy"
+              : "hold";
+
+        const source =
+          position.indicators && typeof position.indicators === "object"
+            ? position.indicators as Record<string, unknown>
+            : details.indicators && typeof details.indicators === "object"
+              ? details.indicators as Record<string, unknown>
+              : {};
+
+        return {
+          id: log.id,
+          symbol: positionSymbol || null,
+          type: positionType,
+          strength: Number(position.strength || 0),
+          confidence: Number(position.confidence || 0),
+          timestamp: log.timestamp.toISOString(),
+          price: Number(position.entryPrice || position.price || 0),
+          indicators: {
+            rsi: source.rsi ?? null,
+            macd: source.macd ?? null,
+            macdSignal: source.macdSignal ?? null,
+            macdHistogram: source.macdHistogram ?? null,
+            ema20: source.ema20 ?? null,
+            ema50: source.ema50 ?? null,
+            sma200: source.sma200 ?? null,
+            bollingerUpper: source.bollingerUpper ?? null,
+            bollingerMiddle: source.bollingerMiddle ?? null,
+            bollingerLower: source.bollingerLower ?? null,
+            atr: source.atr ?? null,
+            volume: source.volume ?? null,
+          },
+          reason: log.message,
+          strategyId: typeof position.strategyId === "string"
+            ? position.strategyId
+            : null,
+        };
+      });
   });
 
   res.json(GetAgentSignalsResponse.parse(signals));

@@ -101,6 +101,16 @@ export class IBKRClient {
   //   this.accountId = accountId;
   // }
 
+  private async fetchIBKR(
+    url: string,
+    init: RequestInit = {}
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set("ngrok-skip-browser-warning", "true");
+    return fetch(url, { ...init, headers });
+  }
+
+
   constructor(
     gatewayUrl: string,
     accountId: string,
@@ -140,7 +150,7 @@ export class IBKRClient {
           headers.Cookie = `api=${this.session}`;
         }
 
-        const res = await fetch(url, {
+        const res = await this.fetchIBKR(url, {
           method: "POST",
           headers,
           body: "{}",
@@ -258,7 +268,7 @@ export class IBKRClient {
       headers.Cookie = `api=${session}`;
     }
 
-    const res = await fetch(url, {
+    const res = await this.fetchIBKR(url, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -309,7 +319,7 @@ export class IBKRClient {
     const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchIBKR(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -381,7 +391,7 @@ export class IBKRClient {
     const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchIBKR(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -468,12 +478,58 @@ export class IBKRClient {
     return data;
   }
 
-  /** Get all open positions */
+  /** Get all open positions, reading every IBKR page. */
   async getPositions(): Promise<IBKRPosition[]> {
     const acct = this.accountId || (await this.getAccounts())[0];
-    // Page 0 returns up to 30 positions; for more pages increment the last number
-    const data = await this.request<IBKRPosition[]>(`/portfolio/${acct}/positions/0`);
-    return data ?? [];
+
+    if (!acct) {
+      throw new Error("IBKR no devolvió una cuenta para consultar posiciones.");
+    }
+
+    const allPositions: IBKRPosition[] = [];
+    const seenConids = new Set<number>();
+    const pageSize = 30;
+    const maxPages = 100;
+
+    for (let page = 0; page < maxPages; page++) {
+      const data = await this.request<unknown>(
+        `/portfolio/${acct}/positions/${page}`
+      );
+
+      if (!Array.isArray(data)) {
+        throw new Error(
+          `IBKR devolvió un formato inválido en la página ${page} de posiciones.`
+        );
+      }
+
+      const positions = data as IBKRPosition[];
+
+      for (const position of positions) {
+        if (
+          !position ||
+          !Number.isSafeInteger(position.conid) ||
+          typeof position.position !== "number" ||
+          !Number.isFinite(position.position)
+        ) {
+          throw new Error(
+            `IBKR devolvió una posición inválida en la página ${page}.`
+          );
+        }
+
+        if (!seenConids.has(position.conid)) {
+          seenConids.add(position.conid);
+          allPositions.push(position);
+        }
+      }
+
+      if (positions.length < pageSize) {
+        return allPositions;
+      }
+    }
+
+    throw new Error(
+      `IBKR superó el límite de seguridad de ${maxPages} páginas de posiciones.`
+    );
   }
 
   /** Get open/recent orders */

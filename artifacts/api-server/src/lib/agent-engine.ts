@@ -450,6 +450,7 @@ export async function getMarketDataFromIBKR(symbol: string, client: IBKRClient) 
     previousClose,
     timestamp: new Date().toISOString(),
     indicators,
+    bars,
     signal: signal.type,
     conid: contract.conid,
   };
